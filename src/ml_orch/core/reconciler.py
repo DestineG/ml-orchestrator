@@ -182,11 +182,17 @@ class Reconciler:
                 lease = lease.transition(L.RELEASED)
                 with self.store.lock:
                     attempt = next(
-                        a
-                        for a in self.store.data.attempts.values()
-                        if a.request_id == request_id
+                        (
+                            a
+                            for a in self.store.data.attempts.values()
+                            if a.request_id == request_id
+                        ),
+                        None,
                     )
-                    self.store.save(lease=lease, attempt=attempt.clear_pending_policy())
+                    self.store.save(
+                        lease=lease,
+                        attempt=attempt.clear_pending_policy() if attempt else None,
+                    )
             return lease
 
     def _manifests(self, track_id: str) -> list[tuple[ManifestDocument, ObjectRef]]:

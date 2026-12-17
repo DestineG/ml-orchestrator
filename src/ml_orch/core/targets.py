@@ -22,6 +22,7 @@ class TargetRecord(Message):
     billing_unit: BillingUnit
     storage_namespace_id: Name
     state: TargetState = TargetState.ACTIVE
+    provider_account_id: Name | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,7 @@ class ExecutionTarget:
 
     def record(self) -> TargetRecord:
         caps = self.provider.capabilities()
+        acct = getattr(self.provider, "account_id", None)
         return TargetRecord(
             self.target_id,
             caps.provider_name,
@@ -83,6 +85,7 @@ class ExecutionTarget:
             self.billing_scope,
             caps.billing_unit,
             self.storage_namespace_id,
+            provider_account_id=acct if isinstance(acct, str) and acct else None,
         )
 
 

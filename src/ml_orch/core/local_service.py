@@ -47,6 +47,7 @@ from .ledger import (
     BillingScopeState,
     BudgetLedger,
     ControlStateStore,
+    LeaseRecord,
     TrackRecord,
 )
 from .reconciler import Reconciler, verify
@@ -390,12 +391,15 @@ class LocalControlService(ControlService):
         if a.state is A.FROZEN_CONFLICT:
             raise GenerationConflictError("frozen attempt")
         if l.state is L.ALLOCATING:
-            if l.acquire_sent:
-                # A crash after intent publication may have lost the reply.
-                self.store.save(lease=l.transition(L.ALLOCATION_UNKNOWN))
-                self.broker.changes(before)
-                return self.reconcile_track(key)
             with self.store.request_os_lock(l.request_id):
+                t, a, l = self.store.current(key)
+                if l.state is not L.ALLOCATING:
+                    return self.reconcile_track(key)
+                if l.acquire_sent:
+                    # A crash after intent publication may have lost the reply.
+                    self.store.save(lease=l.transition(L.ALLOCATION_UNKNOWN))
+                    self.broker.changes(before)
+                    return self.reconcile_track(key)
                 l = replace(l, acquire_sent=True)
                 self.store.save(lease=l)
                 try:
@@ -421,8 +425,26 @@ class LocalControlService(ControlService):
                 try:
                     self.store.save(lease=l)
                 except GenerationConflictError:
+                    released = False
                     with suppress(OSError, MlOrchError, RuntimeError):
-                        target.provider.release(desc.lease_id)
+                        released = bool(target.provider.release(desc.lease_id))
+                    if not released:
+                        with self.store.lock:
+                            d = self.store.data
+                            orphan_id = f"orphan-{uuid4().hex}"
+                            orphan = LeaseRecord(
+                                request_id=orphan_id,
+                                initial_reservation=l.initial_reservation,
+                                estimated_rate_per_hour=l.estimated_rate_per_hour,
+                                state=L.RELEASE_PENDING,
+                                descriptor=desc,
+                                acquire_sent=True,
+                                target_id=t.target_id,
+                                billing_scope=l.billing_scope,
+                            )
+                            self.store.commit(
+                                replace(d, leases={**d.leases, orphan_id: orphan})
+                            )
                     raise
             self.broker.changes(before)
             before = self.store.state(key)

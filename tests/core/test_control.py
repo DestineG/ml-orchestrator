@@ -1214,14 +1214,14 @@ def test_reject_live_target_replacement_and_identity_mismatch(tmp_path: Path) ->
     s1 = MemoryStorage()
     ctl = LocalControlService(
         state_dir=tmp_path / "ctl",
-        targets=[ExecutionTarget("t1", p1, s1)],
+        targets=[ExecutionTarget("t1", p1, s1, billing_scope="shared:CU")],
     )
     with pytest.raises(ValueError, match="already registered"):
-        ctl.add_target(ExecutionTarget("t1", p1, s1))
-    # Restart with a different account under the same target_id must be rejected.
+        ctl.add_target(ExecutionTarget("t1", p1, s1, billing_scope="shared:CU"))
+    # Restart with a different account under the SAME explicit billing_scope must be rejected.
     ctl2 = LocalControlService(state_dir=tmp_path / "ctl", targets=[])
     with pytest.raises(ValueError, match="mismatch"):
-        ctl2.add_target(ExecutionTarget("t1", p2, s1))
+        ctl2.add_target(ExecutionTarget("t1", p2, s1, billing_scope="shared:CU"))
 
 
 def test_late_acquire_superseded_releases_lease(

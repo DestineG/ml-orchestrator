@@ -271,6 +271,10 @@ class ControlStateStore:
     def request_os_lock(self, request_id: str) -> Iterator[None]:
         """Serialize acquire() and reconcile_allocation() for one request across OS processes."""
         with self.mutex("req-os", request_id):
+            held: set[str] = getattr(self._operation, "req_locks", set())
+            if request_id in held:
+                yield
+                return
             lock_dir = self.path.parent / "locks"
             lock_dir.mkdir(parents=True, exist_ok=True)
             lock_path = (
@@ -283,9 +287,12 @@ class ControlStateStore:
                     msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
                 else:
                     fcntl.flock(handle, fcntl.LOCK_EX)
+                next_held = held | {request_id}
+                self._operation.req_locks = next_held
                 try:
                     yield
                 finally:
+                    self._operation.req_locks = held
                     if sys.platform == "win32":
                         msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
                     else:
@@ -316,11 +323,14 @@ class ControlStateStore:
             if lease.state is LeaseState.RELEASED:
                 return nullcontext()
             key = next(
-                t.track_id
-                for t in self.data.tracks.values()
-                if self.data.attempts[t.attempt_id].request_id == request_id
+                (
+                    t.track_id
+                    for t in self.data.tracks.values()
+                    if self.data.attempts[t.attempt_id].request_id == request_id
+                ),
+                None,
             )
-        return self.track_lock(key)
+        return self.track_lock(key) if key is not None else nullcontext()
 
     def validate_operation(self) -> None:
         key = getattr(self._operation, "key", None)
