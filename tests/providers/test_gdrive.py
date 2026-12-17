@@ -115,13 +115,17 @@ def drive(monkeypatch: pytest.MonkeyPatch) -> Iterator[Drive]:
                 assert self.command == "POST"
                 assert params == {
                     "uploadType": ["resumable"],
-                    "fields": ["id,name,size,sha256Checksum,parents,appProperties"],
+                    "fields": [
+                        "id,name,description,size,sha256Checksum,parents,appProperties"
+                    ],
                 }
                 item = json.loads(data)
                 assert item["parents"] == ["folder"]
-                assert (
-                    item["name"] == item["appProperties"]["ml_orch_uri"].split("/")[-1]
-                )
+                assert item["name"] == item["description"].split("/")[-1]
+                for prop_k, prop_v in item.get("appProperties", {}).items():
+                    if len((prop_k + prop_v).encode("utf-8")) > 124:
+                        self.reply(403, {"error": {"message": "appProperty too large"}})
+                        return
                 d.starts += 1
                 key = item.setdefault("id", f"auto-{d.starts}")
                 if key in d.files:
@@ -163,7 +167,7 @@ def drive(monkeypatch: pytest.MonkeyPatch) -> Iterator[Drive]:
             elif path == "/drive/v3/files":
                 assert params["q"] == ["'folder' in parents and trashed = false"]
                 assert params["fields"] == [
-                    "nextPageToken,incompleteSearch,files(id,name,size,sha256Checksum,appProperties)"
+                    "nextPageToken,incompleteSearch,files(id,name,description,size,sha256Checksum,appProperties)"
                 ]
                 index = int(params.get("pageToken", ["0"])[0])
                 d.pages.append(index)
@@ -184,7 +188,7 @@ def drive(monkeypatch: pytest.MonkeyPatch) -> Iterator[Drive]:
                 self.reply(200, d.media[key])
             else:
                 assert params["fields"] == [
-                    "id,name,size,sha256Checksum,trashed,parents,appProperties"
+                    "id,name,description,size,sha256Checksum,trashed,parents,appProperties"
                 ]
                 self.reply(200, d.files[key])
 
@@ -399,3 +403,20 @@ def test_proxy(drive: Drive, monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert store.pregenerate_id() == "id-1-0"
     assert drive.batches == 1
+
+
+def test_long_uri_avoids_app_properties_limit(drive: Drive, tmp_path: Path) -> None:
+    store = drive.backend()
+    path = tmp_path / "manifest.json"
+    path.write_bytes(b"{}")
+    long_uri = (
+        "tracks/track-20261217-longname/attempts/attempt-20261217-001/"
+        "manifests/manifest.attempt-20261217-001.1." + "a" * 64 + ".json"
+    )
+    assert len(long_uri) > 150
+    ref = store.put_file(str(path), long_uri)
+    assert ref.uri == long_uri
+    headed = store.head(ref.object_id)
+    assert headed is not None and headed.uri == long_uri
+    listed = store.list("tracks/track-20261217-longname/")
+    assert [item.uri for item in listed.items] == [long_uri]

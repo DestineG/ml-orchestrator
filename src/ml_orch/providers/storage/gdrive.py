@@ -39,7 +39,7 @@ from ml_orch.contracts.storage import (
     StorageCapabilities,
 )
 
-_FIELDS = "id,name,size,sha256Checksum,parents,appProperties"
+_FIELDS = "id,name,description,size,sha256Checksum,parents,appProperties"
 _LIMIT_GB = 750.0
 _BLOCK = 256 * 1024
 
@@ -288,8 +288,12 @@ class GoogleDriveBackend:
     ) -> ObjectRef:
         metadata: dict[str, object] = {
             "name": uri.rsplit("/", 1)[-1],
+            "description": uri,
             "parents": [self.namespace_id],
-            "appProperties": {"ml_orch_uri": uri, "ml_orch_packaging": packaging.value},
+            "appProperties": {
+                "ml_orch_managed": "1",
+                "ml_orch_packaging": packaging.value,
+            },
         }
         if object_id is not None:
             metadata["id"] = object_id
@@ -360,7 +364,7 @@ class GoogleDriveBackend:
             with self._request(
                 "GET",
                 self._file_url(object_id)
-                + "?fields=id,name,size,sha256Checksum,trashed,parents,appProperties",
+                + "?fields=id,name,description,size,sha256Checksum,trashed,parents,appProperties",
             ) as response:
                 item = json.load(response)
         except FileNotFoundError:
@@ -368,14 +372,15 @@ class GoogleDriveBackend:
         if item.get("trashed") or self.namespace_id not in item.get("parents", []):
             return None
         props = item.get("appProperties", {})
-        if not props.get("ml_orch_uri"):
+        uri = _extract_uri(item)
+        if not uri:
             return None
         if item.get("id") != object_id or not item.get("sha256Checksum"):
             raise StorageIntegrityError()
         return ObjectRef(
             "gdrive",
             item["id"],
-            props["ml_orch_uri"],
+            uri,
             None,
             int(item["size"]),
             item["sha256Checksum"],
@@ -405,7 +410,7 @@ class GoogleDriveBackend:
         folder = self.namespace_id.replace("\\", "\\\\").replace("'", "\\'")
         params = {
             "q": f"'{folder}' in parents and trashed = false",
-            "fields": "nextPageToken,incompleteSearch,files(id,name,size,sha256Checksum,appProperties)",
+            "fields": "nextPageToken,incompleteSearch,files(id,name,description,size,sha256Checksum,appProperties)",
         }
         items = []
         incomplete = False
@@ -415,7 +420,7 @@ class GoogleDriveBackend:
             incomplete |= bool(page.get("incompleteSearch"))
             for item in page.get("files", []):
                 props = item.get("appProperties", {})
-                uri = props.get("ml_orch_uri")
+                uri = _extract_uri(item)
                 if uri and uri.startswith(prefix):
                     items.append(
                         ListedObject(
@@ -455,6 +460,17 @@ class GoogleDriveBackend:
             return self.put_file(
                 str(path), uri, object_id=object_id, packaging=ObjectPackaging.FILE
             )
+
+
+def _extract_uri(item: dict[str, Any]) -> str | None:
+    props = item.get("appProperties", {})
+    if props.get("ml_orch_uri"):
+        return str(props["ml_orch_uri"])
+    if props.get("ml_orch_managed") == "1":
+        desc = item.get("description")
+        if isinstance(desc, str) and desc:
+            return desc
+    return None
 
 
 def _packaging(props: dict[str, Any]) -> ObjectPackaging:
