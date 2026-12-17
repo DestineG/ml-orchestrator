@@ -244,3 +244,26 @@ def test_gpu_oom_unknown_capacity_and_larger_resume(rig: Rig) -> None:
     rec = advisor.recommend(key)
     assert rec.min_gpu_memory_bytes == 81 and rec.action is Action.KEEP
     assert rec.feasible_targets == ("default",)
+
+
+def test_advisor_gpu_model_word_boundary_matching(rig: Rig) -> None:
+    register(rig, "a100")
+    profiles = {
+        "default": TargetProfile(
+            "default", gpu_count=1, gpu_model="Tesla T4", gpu_vram_bytes=16 * 1024**3
+        ),
+        "a100": TargetProfile(
+            "a100",
+            gpu_count=1,
+            gpu_model="NVIDIA A100-SXM4-40GB",
+            gpu_vram_bytes=40 * 1024**3,
+        ),
+    }
+    advisor = RightSizingAdvisor(rig.service, profiles)
+    t4_spec = replace(rig.spec, hardware=replace(rig.spec.hardware, gpu_model="T4"))
+    assert advisor.rank_targets(t4_spec, rig.policy, ["default", "a100"]) == ["default"]
+    a100_spec = replace(rig.spec, hardware=replace(rig.spec.hardware, gpu_model="A100"))
+    assert advisor.rank_targets(a100_spec, rig.policy, ["default", "a100"]) == ["a100"]
+    a10_spec = replace(rig.spec, hardware=replace(rig.spec.hardware, gpu_model="A10"))
+    assert advisor.rank_targets(a10_spec, rig.policy, ["default", "a100"]) == []
+

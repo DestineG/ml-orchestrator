@@ -933,3 +933,23 @@ def test_stop_wins_claim_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     finally:
         resume.set()
         svc.close()
+
+
+def test_workload_env_preserves_ld_library_path_and_strips_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/usr/lib64-nvidia:/usr/local/lib")
+    monkeypatch.setenv("ML_ORCH_TEST_SECRET", "super-secret-value")
+    proxy, _, req = setup_job(tmp_path, SUCCESS)
+    svc = RuntimeService(tmp_path / "node", proxy)
+    monkeypatch.setattr(svc, "_start_runner", lambda: None)
+    monkeypatch.setattr(svc, "_launch", lambda: None)
+    try:
+        svc.start_job(req)
+        svc._prepare()
+        cfg = json.loads((svc.work / "config.json").read_text(encoding="utf-8"))
+        assert cfg["env"]["LD_LIBRARY_PATH"] == "/usr/lib64-nvidia:/usr/local/lib"
+        assert "ML_ORCH_TEST_SECRET" not in cfg["env"]
+    finally:
+        svc.close()
+

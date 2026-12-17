@@ -183,7 +183,13 @@ class RightSizingAdvisor:
                 or p.gpu_count < hw.gpu_count
                 or (hw.gpu_count and p.gpu_vram_bytes < vram)
                 or p.ram_bytes < ram
-                or (hw.gpu_model is not None and p.gpu_model != hw.gpu_model)
+                or (
+                    hw.gpu_model is not None
+                    and not re.search(
+                        rf"(?<![a-z0-9]){re.escape(hw.gpu_model.casefold())}(?![a-z0-9])",
+                        (p.gpu_model or "").casefold(),
+                    )
+                )
             ):
                 continue
             if usage.oom and not p:

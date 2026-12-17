@@ -1255,3 +1255,23 @@ def test_late_acquire_superseded_releases_lease(
         rig.service.submit_experiment(rig.spec, rig.policy)
     assert len(released) == 1
     assert rig.provider.active_assignments == 0
+
+
+@pytest.mark.parametrize(
+    ("required", "actual", "expected"),
+    [
+        ("T4", "Tesla T4", True),
+        ("L4", "NVIDIA L4", True),
+        ("A100", "NVIDIA A100-SXM4-40GB", True),
+        ("a100", "NVIDIA A100-SXM4-40GB", True),
+        ("RTX 4090", "NVIDIA GeForce RTX 4090", True),
+        ("A10", "NVIDIA A100-SXM4-40GB", False),
+        ("T4", "NVIDIA L4", False),
+        (None, "Tesla T4", True),
+    ],
+)
+def test_gpu_model_word_boundary_matching(
+    required: str | None, actual: str, expected: bool
+) -> None:
+    assert LocalControlService._gpu_matches(required, actual) is expected
+

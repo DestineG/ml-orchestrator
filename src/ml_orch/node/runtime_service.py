@@ -859,6 +859,7 @@ class RuntimeService:
                 "TEMP",
                 "TMP",
                 "LANG",
+                "LD_LIBRARY_PATH",
                 "CUDA_VISIBLE_DEVICES",
             )
             if k in os.environ

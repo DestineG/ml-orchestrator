@@ -603,7 +603,7 @@ def test_node(tmp_path: Path) -> None:
         assert proxy.policy.remote_write_prefix == "tracks/test/attempts/attempt"
         assert service.call_args.kwargs["supports_self_release"]
         assert service.call_args.kwargs["on_terminal"] is colab_self_release_or_raise
-        service.return_value.http_server.assert_called_once_with(port=8080)
+        service.return_value.http_server.assert_called_once_with(port=18080)
         service.return_value.close.assert_called_once()
     path = tmp_path / "credentials"
     path.write_text(raw)
@@ -839,3 +839,107 @@ def test_remote_rotation_preserves_guard_and_cache(tmp_path: Path) -> None:
         not old.exists() and not (root / "runtime_wal.json").exists() and cache.exists()
     )
     assert guard.arm(1, 1000) == deadline
+
+
+@pytest.mark.parametrize(
+    ("gpu", "endpoint"),
+    [
+        ("T4", "gpu-t4-s-abc123def"),
+        ("L4", "gpu-l4-s-xyz789uvw"),
+        ("A100", "gpu-a100-s-0123abcd"),
+        (None, "tpu-v5e1-s-9988ffee"),
+    ],
+)
+def test_gpu_and_tpu_endpoint_parsing(
+    tmp_path: Path, gpu: str | None, endpoint: str
+) -> None:
+    cli = FakeCLI(tmp_path)
+
+    def run_gpu(
+        argv: list[str], timeout: float, input_text: str | None = None
+    ) -> CommandResult:
+        cli.calls.append(argv)
+        if argv[1] == "new":
+            cli.sessions = (
+                f"[{argv[3]}] {endpoint} | Hardware: {gpu or 'TPU'} | Shape: STANDARD"
+            )
+            return CommandResult(0, f"{endpoint}\n[colab] Session READY.")
+        if argv[1] == "sessions":
+            return CommandResult(0, cli.sessions)
+        if argv[1] == "stop":
+            cli.sessions = EMPTY
+            return CommandResult(0)
+        return CommandResult(0)
+
+    provider = ColabProvider(
+        account_id="research",
+        runner=run_gpu,
+        spawner=cli.spawn,
+        key_path=cli.key,
+        colab_bin=BINARY,
+    )
+    hw = HardwareRequirement(gpu_count=1 if gpu else 0, gpu_model=gpu)
+    lease = provider.acquire("req-gpu", hw)
+    assert lease.lease_id == endpoint
+    assert provider.inspect(lease.lease_id).state is State.RUNNING
+    # Fresh provider with name-only inventory must treat GPU/TPU endpoint as UNKNOWN, not ABSENT.
+    cli.sessions = "mlorch-abcdef0123456789"
+    fresh = ColabProvider(
+        account_id="research",
+        runner=run_gpu,
+        spawner=cli.spawn,
+        key_path=cli.key,
+        colab_bin=BINARY,
+    )
+    assert fresh.inspect(endpoint).state is State.UNKNOWN
+    cli.sessions = f"[{provider._sessions[endpoint]}] {endpoint} | Hardware: {gpu or 'TPU'} | Shape: STANDARD"
+    assert provider.release(lease.lease_id)
+    assert provider.inspect(lease.lease_id).state is State.ABSENT
+
+
+def test_colab_node_template_allowlist_and_cuda_ld_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ml_orch.contracts.storage import StorageProxyPolicy
+
+    policy = StorageProxyPolicy(
+        "gdrive",
+        "{attempt_id}",
+        (str(tmp_path / ".idle"),),
+        "tracks/{track_id}/attempts/{attempt_id}",
+    )
+    raw = json.dumps(
+        {"client_id": "id", "client_secret": "secret", "refresh_token": "token"}
+    )
+    cfg = colab_node_bootstrap_config(
+        root_folder_id="folder",
+        policy=policy,
+        credentials_json=raw,
+        state_dir=tmp_path,
+    )
+    assert cfg.env["ML_ORCH_PORT"] == "18080"
+    real_is_dir = Path.is_dir
+
+    def fake_is_dir(self: Path) -> bool:
+        if self == Path("/usr/lib64-nvidia"):
+            return True
+        return real_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", fake_is_dir)
+    with (
+        patch.dict(
+            os.environ,
+            {
+                **cfg.env,
+                "ML_ORCH_ATTEMPT_ID": "att1",
+                "ML_ORCH_TRACK_ID": "trk1",
+                "LD_LIBRARY_PATH": "/usr/local/lib",
+            },
+        ),
+        patch("ml_orch.node.runtime_service.RuntimeService") as service,
+    ):
+        run_colab_node()
+        proxy = service.call_args.args[1]
+        assert str((tmp_path / "att1").resolve()) in proxy.policy.local_path_allowlist
+        assert os.environ["LD_LIBRARY_PATH"].startswith("/usr/lib64-nvidia:")
+

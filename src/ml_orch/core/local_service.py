@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from collections.abc import Callable, Iterable
 from contextlib import suppress
@@ -632,12 +633,23 @@ class LocalControlService(ControlService):
         return self._launch(key)
 
     @staticmethod
+    def _gpu_matches(required: str | None, actual: str) -> bool:
+        if required is None:
+            return True
+        return bool(
+            re.search(
+                rf"(?<![a-z0-9]){re.escape(required.casefold())}(?![a-z0-9])",
+                actual.casefold(),
+            )
+        )
+
+    @staticmethod
     def _check(health: api.HealthzResponse, hw: HardwareRequirement) -> None:
         health.require_compatible()
         suitable = sum(
             g.healthy
             and g.free_memory_bytes >= hw.min_gpu_memory_bytes
-            and (hw.gpu_model is None or hw.gpu_model == g.model)
+            and LocalControlService._gpu_matches(hw.gpu_model, g.model)
             for g in health.gpu_info
         )
         if (

@@ -16,7 +16,7 @@ import tempfile
 import time
 from builtins import list as List
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.client import HTTPException, HTTPMessage
 from pathlib import Path
 from threading import RLock
@@ -48,7 +48,7 @@ from ml_orch.contracts.storage import StorageProxyPolicy
 
 _OWNER = ResourceOwnership.EPHEMERAL_OWNED
 _RATES = {"CPU": 0.08, "T4": 1.96, "L4": 4.82, "G4": 5.5, "A100": 13.08, "H100": 15.0}
-_ENDPOINT = re.compile(r"(?<![\w-])m-s-[\w-]+")
+_ENDPOINT = re.compile(r"(?<![\w-])(?:m|(?:gpu|tpu)-[a-z0-9]+)-s-[\w-]+")
 _BUSY = "HTTP 429: Already-active SSH session"
 _CAPS = ComputeCapabilities(
     provider_name="colab",
@@ -503,12 +503,13 @@ class ColabProvider:
         cached = self._sessions.get(lease_id)
         if cached and cached in rows and rows[cached][0] == cached:
             return cached
-        if not lease_id.startswith("m-s-") and any(
+        is_endpoint = bool(_ENDPOINT.fullmatch(lease_id))
+        if not is_endpoint and any(
             not name for name, _ in rows.values()
         ):
             raise ConnectionError("Anonymous Colab session may still be active")
-        if lease_id.startswith("m-s-") and any(
-            not ep.startswith("m-s-") for ep in rows
+        if is_endpoint and any(
+            not _ENDPOINT.fullmatch(ep) for ep in rows
         ):
             raise ConnectionError("Name-only Colab session may still be active")
         return None
@@ -763,10 +764,12 @@ def colab_node_bootstrap_config(
     credentials_file: Path | None = None,
     unlink_credentials_file: bool = True,
     state_dir: Path = Path("/content/ml-orch"),
-    port: int = 8080,
+    port: int = 18080,
 ) -> NodeBootstrapConfig:
     """Use GoogleDriveCredentials JSON inline or a single-use file on the VM.
 
+    Defaults to port 18080 because Colab's built-in runtime server occupies
+    8080; pass matching ``remote_port`` to :class:`ExecutionTarget`.
     For a reusable target, set policy.active_attempt_id to "{attempt_id}" and
     remote_write_prefix to "tracks/{track_id}/attempts/{attempt_id}". The node
     fills these from the controller's environment before starting the service.
@@ -803,6 +806,11 @@ def run_colab_node() -> None:
         GoogleDriveCredentials,
     )
 
+    if Path("/usr/lib64-nvidia").is_dir():
+        ld = os.environ.get("LD_LIBRARY_PATH", "")
+        parts = [p for p in ld.split(":") if p]
+        if "/usr/lib64-nvidia" not in parts:
+            os.environ["LD_LIBRARY_PATH"] = ":".join(["/usr/lib64-nvidia", *parts])
     raw = os.environ.pop("ML_ORCH_DRIVE_JSON", None)
     filename = os.environ.pop("ML_ORCH_DRIVE_FILE", None)
     timeout = float(os.getenv("ML_ORCH_IDLE_WATCHDOG_TIMEOUT_S", "0"))
@@ -829,13 +837,27 @@ def run_colab_node() -> None:
     policy = StorageProxyPolicy.from_json(os.environ["ML_ORCH_STORAGE_POLICY"])
     attempt = os.getenv("ML_ORCH_ATTEMPT_ID")
     track = os.getenv("ML_ORCH_TRACK_ID")
+    root = Path(os.environ["ML_ORCH_STATE_DIR"])
+    was_template = policy.active_attempt_id == "{attempt_id}"
     if attempt and track:
         policy = bind_policy(policy, track, attempt)
-    elif policy.active_attempt_id != "{attempt_id}" and epoch:
+        if was_template:
+            attempt_dir = (root / attempt).resolve()
+            if not any(
+                attempt_dir.is_relative_to(Path(p).resolve())
+                for p in policy.local_path_allowlist
+            ):
+                policy = replace(
+                    policy,
+                    local_path_allowlist=(
+                        *policy.local_path_allowlist,
+                        str(attempt_dir),
+                    ),
+                )
+    elif not was_template and epoch:
         raise ValueError("recycle requires an attempt policy template")
     deferred = policy.active_attempt_id == "{attempt_id}"
     backend = GoogleDriveBackend(credentials, os.environ["ML_ORCH_DRIVE_FOLDER"])
-    root = Path(os.environ["ML_ORCH_STATE_DIR"])
     guard = None
     if timeout > 0:
         lease = os.environ["ML_ORCH_LEASE_ID"]
