@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from . import Amount, Count, Message, Name, Positive
-from .enums import BillingUnit, LeaseState, ResourceOwnership
+from .enums import BillingUnit, ProviderInstanceState, ResourceOwnership
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,12 @@ class ComputeCapabilities(Message):
     supports_negative_oom_adj: bool
     allocation: AllocationCapabilities
 
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        limit = self.max_concurrent_tunnels_per_lease
+        if limit is not None and (limit > 0) != self.supports_port_forward:
+            raise ValueError("tunnel limit contradicts port forwarding capability")
+
 
 @dataclass(frozen=True)
 class HardwareRequirement(Message):
@@ -55,7 +62,7 @@ class GPUInfo(Message):
 @dataclass(frozen=True)
 class LeaseDescriptor(Message):
     lease_id: Name
-    request_id: Name
+    request_id: Name | None
     provider_name: Name
     resource_ownership: ResourceOwnership
     gpu_ids: tuple[Name, ...] = ()
@@ -65,7 +72,7 @@ class LeaseDescriptor(Message):
 @dataclass(frozen=True)
 class LeaseInspection(Message):
     lease_id: Name
-    state: LeaseState
+    state: ProviderInstanceState
     observed_at_s: Amount
     gpu_info: tuple[GPUInfo, ...] = ()
     error_signature: Name | None = None
@@ -80,14 +87,39 @@ class BillingSnapshot(Message):
     active_assignments: Count
 
 
+@dataclass(frozen=True)
+class NodeBootstrapConfig(Message):
+    command: tuple[Name, ...]
+    env: Mapping[Name, str] = field(default_factory=dict)
+    working_dir: Name | None = None
+    startup_timeout_s: Positive = 60
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if not self.command:
+            raise ValueError("empty bootstrap command")
+
+
 class ComputeProvider(Protocol):
     def capabilities(self) -> ComputeCapabilities: ...
-    def acquire(
-        self, request_id: str, hw_req: HardwareRequirement
-    ) -> LeaseDescriptor: ...
+    def acquire(self, request_id: str, hw_req: HardwareRequirement) -> LeaseDescriptor:
+        """Return a descriptor matching request_id."""
+        ...
+
+    def bootstrap(self, lease_id: str, config: NodeBootstrapConfig) -> None: ...
+    def estimate_rate_per_hour(self, hw_req: HardwareRequirement) -> float: ...
     def inspect(self, lease_id: str) -> LeaseInspection: ...
-    def list(self) -> list[LeaseDescriptor]: ...
-    def reconcile(self, request_id: str) -> LeaseDescriptor | None: ...
+    def list(self) -> list[LeaseDescriptor]:
+        """Only unattributed inventory may have a null request_id."""
+        ...
+
+    def reconcile(self, request_id: str) -> LeaseDescriptor | None:
+        """Match request_id, return None only on authoritative absence, or raise AllocationAmbiguousError."""
+        ...
+
     def release(self, lease_id: str) -> bool: ...
-    def connect(self, lease_id: str, remote_port: int) -> str: ...
+    def connect(
+        self, lease_id: str, remote_port: int, *, force: bool = False
+    ) -> str: ...
+    def disconnect(self, lease_id: str) -> None: ...
     def get_billing(self) -> BillingSnapshot | None: ...

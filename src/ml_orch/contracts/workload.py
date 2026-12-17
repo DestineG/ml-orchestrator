@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import os
 import re
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 from . import Count, Digest, Message, Name, Positive
-from .errors import StorageIntegrityError
+from .enums import ObjectPackaging
+from .errors import PathSecurityError, StorageIntegrityError
 
 JOB_OUT = "JOB_OUT"
 JOB_CKPT = "JOB_CKPT"
@@ -60,22 +63,28 @@ class WorkloadResult(Message):
 
 def validate_checkpoint_name(name: str, *, is_directory: bool = False) -> None:
     """Require a numeric version in a single published basename."""
+    stem, dot, suffix = name.rpartition(".")
     if (
-        not re.fullmatch(r"[^/\\\x00]+", name)
-        or ".tmp" in name.lower()
-        or name.endswith(".READY")
-        or not re.search(r"(?:^|[._-])[0-9]+(?:[._-]|$)", name)
-        or (not is_directory and not Path(name).suffix)
+        name.startswith(".")
+        or re.search(r"[/\\\x00-\x1f\x7f]", name)
+        or re.search(r"\.(tmp|part|partial|ready)(?:\.|$)", name, re.IGNORECASE)
+        or (not is_directory and (not dot or not suffix.strip()))
+        or not re.search(r"[0-9]", name if is_directory else stem)
     ):
         raise ValueError("expected an immutable versioned checkpoint name")
 
 
 def validate_checkpoint_path(path: Path) -> None:
+    if path.is_symlink():
+        raise PathSecurityError("checkpoint symlink")
     directory = path.is_dir()
     validate_checkpoint_name(path.name, is_directory=directory)
     if directory:
-        if not (path / ".READY").is_file():
-            raise ValueError("directory requires .READY")
+        marker = path / ".READY"
+        if marker.is_symlink():
+            raise PathSecurityError("marker symlink")
+        if not marker.is_file():
+            raise ValueError("directory requires a regular .READY file")
     elif not path.is_file():
         raise ValueError("missing checkpoint file")
 
@@ -84,29 +93,61 @@ def validate_checkpoint_path(path: Path) -> None:
 class CheckpointArtifact(Message):
     local_path: Name
     global_step: Count
-    is_directory: bool = False
+    packaging: ObjectPackaging = ObjectPackaging.FILE
+
+    @property
+    def is_directory(self) -> bool:
+        return self.packaging is ObjectPackaging.TAR
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        validate_checkpoint_name(
-            Path(self.local_path).name, is_directory=self.is_directory
-        )
+        parts = re.split(r"[/\\]", self.local_path)
+        if ".." in parts:
+            raise ValueError("checkpoint path traversal")
+        validate_checkpoint_name(parts[-1], is_directory=self.is_directory)
 
 
 @dataclass(frozen=True)
 class FileMutationFence(Message):
     inode: Count
     ctime_ns: int
+    mtime_ns: int
     size: Count
 
     @classmethod
+    def _from_stat(cls, st: os.stat_result) -> FileMutationFence:
+        if not stat.S_ISREG(st.st_mode):
+            raise PathSecurityError("expected regular file")
+        return cls(st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+
+    @classmethod
     def capture(cls, path: Path) -> FileMutationFence:
-        st = path.stat()
-        return cls(st.st_ino, st.st_ctime_ns, st.st_size)
+        return cls._from_stat(path.lstat())
+
+    @classmethod
+    def capture_fd(cls, fd: int) -> FileMutationFence:
+        return cls._from_stat(os.fstat(fd))
 
     def assert_unchanged(self, path: Path) -> None:
-        if self != self.capture(path):
+        try:
+            current = self.capture(path)
+        except OSError as exc:
+            raise StorageIntegrityError("checkpoint unavailable") from exc
+        if self != current:
             raise StorageIntegrityError("checkpoint changed during transfer")
+
+    def assert_unchanged_fd(self, fd: int) -> None:
+        try:
+            current = self.capture_fd(fd)
+        except OSError as exc:
+            raise StorageIntegrityError("checkpoint descriptor unavailable") from exc
+        if self != current:
+            raise StorageIntegrityError("checkpoint changed during transfer")
+
+
+def validate_stop_exit(stopped_before_launch: bool, exit_code: int | None) -> None:
+    if exit_code != (None if stopped_before_launch else EXIT_GRACEFUL_STOP):
+        raise ValueError("stop requires no exit before launch or exit 75 after launch")
 
 
 class WorkloadContract(Protocol):

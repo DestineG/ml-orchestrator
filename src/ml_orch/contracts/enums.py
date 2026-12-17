@@ -76,3 +76,23 @@ class EventKind(str, Enum):
     STORAGE_WARNING = "STORAGE_WARNING"
     HEARTBEAT_TIMEOUT = "HEARTBEAT_TIMEOUT"
     FROZEN_CONFLICT = "FROZEN_CONFLICT"
+
+
+class ProviderInstanceState(str, Enum):
+    PROVISIONING = "PROVISIONING"
+    RUNNING = "RUNNING"
+    ABSENT = "ABSENT"
+    UNHEALTHY = "UNHEALTHY"
+    UNKNOWN = "UNKNOWN"
+
+
+class ObjectPackaging(str, Enum):
+    FILE = "file"
+    TAR = "tar"
+
+
+NODE_REPORTABLE_ATTEMPT_STATES: frozenset[AttemptState] = frozenset(AttemptState) - {
+    AttemptState.PENDING,
+    AttemptState.LOST,
+    AttemptState.FROZEN_CONFLICT,
+}

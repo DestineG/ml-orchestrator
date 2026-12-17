@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import json
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import pytest
 from jsonschema import Draft202012Validator
 
-from ml_orch.contracts import Message
+from ml_orch.contracts import Message, truncate_error_signature
 from ml_orch.contracts import runtime_api as api
 from ml_orch.contracts.compute import GPUInfo, HardwareRequirement
 from ml_orch.contracts.enums import AttemptState, IsolationMode, TrustLevel
@@ -33,7 +33,7 @@ SPEC = ExperimentSpec(
     "b" * 64,
     "fp32",
     None,
-    "train.py",
+    ("python", "train.py"),
 )
 POLICY = ExperimentPolicy(15, 120, 180)
 HEALTH = api.HealthzResponse(
@@ -43,45 +43,69 @@ HEALTH = api.HealthzResponse(
     True,
     200,
     300,
+    400,
+    1234,
     False,
     api.PROTOCOL_VERSION,
 )
-START = api.StartJobRequest(FENCE, POLICY, 1000, 1060, "key", "track", SPEC, REF)
+START = api.StartJobRequest(
+    "key", api.StartJobBody(FENCE, "track", SPEC, POLICY, REF, resume_from=REF)
+)
 STATE = api.RuntimeStateResponse(
     FENCE,
     AttemptState.RUNNING,
-    None,
-    None,
     2,
     45,
     105,
     0,
     7,
     REF,
-    REF,
+    "id",
+    REF.sha256,
     api.Telemetry(85),
 )
-ENDPOINTS: dict[str, tuple[Message, Message]] = {
-    "GET /healthz": (Message(), HEALTH),
-    "POST /jobs": (START, api.StartJobResponse(FENCE)),
-    "PATCH /policy": (
-        api.UpdatePolicyRequest(FENCE, replace(POLICY, policy_rev=1), 1000, 1060, 0),
-        api.UpdatePolicyResponse(FENCE, 1),
-    ),
-    "GET /state": (FENCE, STATE),
+UPDATE = api.UpdatePolicyRequest(
+    "update", api.UpdatePolicyBody(FENCE, 0, replace(POLICY, policy_rev=1))
+)
+STOP = api.StopJobRequest("stop", api.StopJobBody(FENCE, 20))
+ENDPOINTS: dict[str, tuple[Message | None, Message]] = {
+    "GET /healthz": (None, HEALTH),
+    "POST /jobs": (START.body, api.StartJobResponse(FENCE)),
+    "PATCH /policy": (UPDATE.body, api.UpdatePolicyResponse(FENCE, 1)),
+    "GET /state": (api.StateQuery("l", "a", 1), STATE),
     "GET /logs": (
-        api.LogsQuery(FENCE, 2, 100),
+        api.LogsQuery("l", "a", 1, 2, 100),
         api.LogsResponse("s", 10, 12, True, "hi"),
     ),
-    "POST /stop": (api.StopJobRequest("stop", FENCE, 20), api.StopJobResponse(FENCE)),
+    "POST /stop": (STOP.body, api.StopJobResponse(FENCE)),
 }
 
 
 @pytest.mark.parametrize("route", ENDPOINTS)
 def test_http_contract(route: str) -> None:
     assert set(ENDPOINTS) == set(api.RUNTIME_API_SCHEMAS)
-    for side, msg in zip(("request", "response"), ENDPOINTS[route], strict=True):
-        schema = api.RUNTIME_API_SCHEMAS[route][side]
+    schemas = api.RUNTIME_API_SCHEMAS[route]
+    assert set(schemas) == {"headers", "body", "query", "response"}
+    get = route.startswith("GET")
+    assert schemas["body" if get else "query"] is None
+    headers = schemas["headers"]
+    if get:
+        assert headers is None
+    else:
+        assert headers is not None
+        Draft202012Validator.check_schema(headers)
+        check = Draft202012Validator(headers)
+        check.validate({"Idempotency-Key": "key"})
+        assert not check.is_valid({})
+        assert not check.is_valid({"Idempotency-Key": "key\\n"})
+    for side, msg in zip(
+        ("query" if get else "body", "response"), ENDPOINTS[route], strict=True
+    ):
+        schema = schemas[side]
+        if msg is None:
+            assert schema is None
+            continue
+        assert schema is not None
         Draft202012Validator.check_schema(schema)
         validator = Draft202012Validator(schema)
         wire = json.loads(msg.to_json())
@@ -148,22 +172,31 @@ def test_runtime_invariants() -> None:
         replace(HEALTH, protocol_version="old").require_compatible()
     assert api.StartJobResponse.http_status == 202
     with pytest.raises(ValueError):
-        api.StartJobResponse(FENCE, AttemptState.RUNNING)
+        api.StartJobResponse(FENCE, AttemptState.LOST)
     with pytest.raises(ValueError):
         api.LogsResponse("s", 4, 3, False, "")
     with pytest.raises(ValueError):
-        api.LogsQuery(FENCE, 0, 65537)
+        api.LogsQuery("l", "a", 1, 0, 65537)
     with pytest.raises(ValueError):
-        replace(START, hard_deadline=1000)
+        api.StartJobBody.from_dict({**START.body.to_dict(), "hard_deadline": 1000})
     with pytest.raises(PolicyRevConflictError):
-        api.UpdatePolicyRequest(FENCE, POLICY, 2, 3, 0)
+        api.UpdatePolicyBody(FENCE, 0, POLICY)
     with pytest.raises(ValueError):
         api.StopJobRequest.from_json('{"idempotency_key":"a","idempotency_key":"b"}')
 
 
 def test_supervisor_evidence() -> None:
     snapshot = api.SupervisorStateSnapshot(
-        FENCE, AttemptState.UNKNOWN, None, None, 1, 2, 100, 200, 50
+        FENCE,
+        AttemptState.UNKNOWN,
+        1,
+        2,
+        100,
+        200,
+        50,
+        workload_pid=2,
+        workload_pgid=2,
+        workload_start_time_ticks=10,
     )
     assert type(snapshot).from_json(snapshot.to_json()) == snapshot
     with pytest.raises(ValueError):
@@ -177,11 +210,10 @@ def test_scientific_hash() -> None:
     assert len(expected) == 64
     assert (
         replace(
-            START,
+            START.body,
             fence=api.GenerationFence("new", "b", 2),
             track_id="other",
             policy=replace(POLICY, max_usd=3),
-            hard_deadline=1200,
         ).spec.compute_spec_sha256()
         == expected
     )
@@ -201,7 +233,7 @@ def test_scientific_hash() -> None:
         "dependency_lock_sha256": "d" * 64,
         "precision": "fp16",
         "initial_weights_sha256": "e" * 64,
-        "entrypoint": "other",
+        "entrypoint": ["other"],
     }
     for name, value in changes.items():
         assert (
@@ -222,3 +254,181 @@ def test_policy() -> None:
             ExperimentPolicy(*clocks)
     with pytest.raises(ValueError):
         replace(POLICY, max_cu=-1)
+
+
+@dataclass(frozen=True)
+class Nullable(Message):
+    first: None | int
+    last: int | None
+
+
+def test_wire_primitives() -> None:
+    for value in (None, 1):
+        nullable = Nullable(value, value)
+        assert Nullable.from_json(nullable.to_json()) == nullable
+        Draft202012Validator(Nullable.schema()).validate(nullable.to_dict())
+    for raw in (b"\xff", b"{", b"[" * 3000 + b"]" * 3000):
+        with pytest.raises(ValueError):
+            Nullable.from_json(raw)
+    for name in (" ", "\x00", "\x7f", "a\n", "a\rb", "a\t"):
+        with pytest.raises(ValueError):
+            replace(FENCE, lease_id=name)
+    assert truncate_error_signature("\x00 abc\nde\x7f") == "abc de"
+    assert truncate_error_signature("界" * 300) == "界" * 256
+    assert truncate_error_signature("abc", 2) == "ab"
+    for request in (START, STOP, UPDATE):
+        assert type(request).from_json(request.to_json()) == request
+        for key in ("bad\r\nX: y", "bad\n", "bad key", "x" * 129, "", "界"):
+            with pytest.raises(ValueError):
+                type(request).from_dict({**request.to_dict(), "idempotency_key": key})
+        with pytest.raises(ValueError):
+            type(request.body).from_dict(
+                {**request.body.to_dict(), "idempotency_key": "key"}
+            )
+
+
+def test_depth_and_precision() -> None:
+    nested: object = 1
+    for _ in range(30):
+        nested = [nested]
+    boundary = replace(SPEC, hyperparameters={"nested": nested})
+    assert ExperimentSpec.from_json(boundary.to_json()) == boundary
+    nested = [nested]
+    with pytest.raises(ValueError):
+        replace(SPEC, hyperparameters={"nested": nested})
+    with pytest.raises(ValueError):
+        ExperimentSpec.from_json(
+            json.dumps({**SPEC.to_dict(), "hyperparameters": {"nested": nested}})
+        )
+    big = 2**53 + 1
+    assert replace(SPEC, hyperparameters={"n": big}).hyperparameters["n"] == big
+    with pytest.raises(ValueError):
+        replace(POLICY, max_usd=big)
+    assert replace(POLICY, max_usd=2**53).max_usd == float(2**53)
+    assert (
+        replace(POLICY, max_usd=-0.0).to_json()
+        == replace(POLICY, max_usd=0.0).to_json()
+    )
+    assert (
+        replace(SPEC, hyperparameters={"n": -0.0}).compute_spec_sha256()
+        == replace(SPEC, hyperparameters={"n": 0.0}).compute_spec_sha256()
+    )
+    with pytest.raises(ValueError):
+        replace(SPEC, entrypoint=())
+
+
+def test_job_references() -> None:
+    weights = replace(REF, sha256="c" * 64)
+    spec = replace(SPEC, initial_weights_sha256=weights.sha256)
+    job = replace(
+        START.body, spec=spec, initial_weights_ref=weights, dataset_refs=(REF,)
+    )
+    assert api.StartJobBody.from_json(job.to_json()) == job
+    with pytest.raises(ValueError):
+        replace(job, code_ref=weights)
+    for wrong in (None, REF):
+        with pytest.raises(ValueError):
+            replace(job, initial_weights_ref=wrong)
+    with pytest.raises(ValueError):
+        replace(START.body, initial_weights_ref=REF)
+    with pytest.raises(ValueError):
+        replace(job, track_id="x" * 65536)
+
+
+def test_queries_and_receipts() -> None:
+    state = api.StateQuery("l", "a", 1)
+    logs = api.LogsQuery("l", "a", 1, 0, 65536)
+    assert state.to_fence() == logs.to_fence() == FENCE
+    assert state.to_query_params() == {
+        "lease_id": "l",
+        "attempt_id": "a",
+        "generation": "1",
+    }
+    assert logs.to_query_params() == {
+        **state.to_query_params(),
+        "offset": "0",
+        "limit": "65536",
+    }
+    assert replace(logs, stream_id="s").to_query_params()["stream_id"] == "s"
+    assert api.PROTOCOL_VERSION == "1.0-rc2"
+    assert STOP.body.stop_reason == "user_stop"
+    assert (
+        api.StartJobResponse(FENCE, AttemptState.RUNNING).state is AttemptState.RUNNING
+    )
+    for terminal in (AttemptState.SUCCEEDED, AttemptState.FAILED, AttemptState.STOPPED):
+        assert api.StopJobResponse(FENCE, terminal).state is terminal
+    with pytest.raises(ValueError):
+        api.StopJobResponse(FENCE, AttemptState.RUNNING)
+    Draft202012Validator.check_schema(api.ERROR_RESPONSE_SCHEMA)
+
+
+def test_node_evidence() -> None:
+    for state in (
+        AttemptState.PENDING,
+        AttemptState.LOST,
+        AttemptState.FROZEN_CONFLICT,
+    ):
+        with pytest.raises(ValueError):
+            replace(STATE, state=state)
+        with pytest.raises(ValueError):
+            api.StartJobResponse(FENCE, state)
+    for state in (
+        AttemptState.PREPARING,
+        AttemptState.STARTING,
+        AttemptState.RUNNING,
+        AttemptState.DRAINING,
+        AttemptState.UNKNOWN,
+    ):
+        for key, value in (
+            ("exit_code", 0),
+            ("exit_signal", 9),
+            ("stopped_before_launch", True),
+        ):
+            with pytest.raises(ValueError):
+                api.RuntimeStateResponse.from_dict(
+                    {**STATE.to_dict(), "state": state, key: value}
+                )
+    early = replace(STATE, state=AttemptState.STOPPED, stopped_before_launch=True)
+    replace(early, stopped_before_launch=False, exit_code=75)
+    with pytest.raises(ValueError):
+        replace(early, exit_code=75)
+    with pytest.raises(ValueError):
+        replace(early, stopped_before_launch=False)
+    replace(STATE, state=AttemptState.SUCCEEDED, exit_code=0)
+    failed = replace(STATE, state=AttemptState.FAILED, exit_signal=9)
+    with pytest.raises(ValueError):
+        replace(failed, exit_code=1)
+    for code in (-1, 256):
+        with pytest.raises(ValueError):
+            replace(failed, exit_signal=None, exit_code=code)
+    snapshot = api.SupervisorStateSnapshot(
+        FENCE, AttemptState.STARTING, 123, 1, 100, 200, 50, kill_deadline_mono_s=200
+    )
+    with pytest.raises(ValueError):
+        replace(snapshot, authorized_deadline_mono_s=200)
+    with pytest.raises(ValueError):
+        replace(snapshot, kill_deadline_mono_s=201)
+
+
+def test_lab_drive_state_budget() -> None:
+    ref = ObjectRef(
+        "gdrive",
+        "1" + "x" * 32,
+        "drive://lab-ssh/experiments/"
+        + "a" * 36
+        + "/checkpoints/epoch=1-step=1000.ckpt",
+        "123456789",
+        8_000_000_000,
+        "f" * 64,
+    )
+    state = replace(
+        STATE,
+        fence=api.GenerationFence("lab-ssh-545server2-" + "a" * 36, "b" * 36, 123),
+        latest_object_ref=ref,
+        latest_manifest_id="1" + "m" * 32,
+        telemetry=api.Telemetry(89.1, 16_000_000_000, 1, 1000),
+        error_signature="界" * 256,
+    )
+    assert len(state.to_json()) < 2048
+    with pytest.raises(ValueError):
+        replace(state, error_signature="x" * 257)

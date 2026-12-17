@@ -21,15 +21,24 @@ class ExperimentSpec(Message):
     dependency_lock_sha256: Digest
     precision: Name
     initial_weights_sha256: Digest | None
-    entrypoint: Name
+    entrypoint: tuple[Name, ...]
     hardware: HardwareRequirement = field(default_factory=HardwareRequirement)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if not self.entrypoint:
+            raise ValueError("empty entrypoint")
 
     def compute_spec_sha256(self) -> str:
         return compute_spec_sha256(self)
 
 
 def compute_spec_sha256(spec: ExperimentSpec) -> str:
-    """Hash only scientific inputs with sorted compact UTF-8 JSON, including nested keys."""
+    """Hash only scientific inputs with sorted compact UTF-8 JSON, including nested keys.
+
+    Hardware is excluded. Put world_size, global batch and other numerically
+    relevant parallelism in hyperparameters.
+    """
     data = spec.to_dict()
     scientific = {
         k: data[k]
@@ -50,7 +59,7 @@ def compute_spec_sha256(spec: ExperimentSpec) -> str:
 
 @dataclass(frozen=True)
 class ExperimentPolicy(Message):
-    """Durations are relative seconds. Runtime requests also carry absolute cutoffs."""
+    """Durations are relative seconds. The node derives monotonic deadlines."""
 
     heartbeat_timeout_s: Positive
     authorized_duration_s: Positive
@@ -106,4 +115,8 @@ class ControlService(Protocol):
     def get_experiment_state(self, track_id: str) -> TrackState: ...
     def update_policy(self, track_id: str, policy: ExperimentPolicy) -> TrackState: ...
     def stop_experiment(self, track_id: str) -> TrackState: ...
-    def resume_experiment(self, track_id: str) -> TrackState: ...
+    def resume_experiment(
+        self, track_id: str, *, allow_restart_from_scratch: bool = False
+    ) -> TrackState:
+        """Require a verified resume anchor unless a fresh start is explicitly allowed."""
+        ...

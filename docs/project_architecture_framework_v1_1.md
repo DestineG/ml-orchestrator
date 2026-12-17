@@ -202,7 +202,11 @@ stateDiagram-v2
     direction LR
     [*] --> PENDING
     PENDING --> PREPARING: POST /jobs 202 接单
-    PREPARING --> RUNNING: JobSupervisor 拉起进程
+    PREPARING --> STARTING: 准备完成
+    STARTING --> RUNNING: JobSupervisor 拉起进程
+    STARTING --> DRAINING: 收到停止请求
+    STARTING --> FAILED: 启动失败
+    STARTING --> UNKNOWN: 通道断联
     PREPARING --> FAILED: 数据/校验/启动失败
     RUNNING --> DRAINING: 授权到期 / POST stop
     RUNNING --> UNKNOWN: 通道断联 (云端按三时钟继续)
@@ -227,7 +231,7 @@ stateDiagram-v2
 | 远端事实（Committed + Platform 状态） | 本地 `Reconciler` 裁决 | 后续动作 |
 |---|---|---|
 | 存在当前有效 `generation` 的合法 `SUCCEEDED` 清单且必要产物完整 | **`SUCCEEDED`** | 晋升 Track 权威结果；Lease 转 `RELEASE_PENDING` |
-| 存在当前有效 `generation` 的合法 `STOPPED` 清单（注明可恢复检查点） | **`STOPPED`** | 更新恢复锚点；Lease 转 `RELEASE_PENDING` |
+| 存在当前有效 `generation` 的合法 `TERMINAL_STOPPED` 清单 | **`STOPPED`** | 停止状态与 `resume_anchor` 解耦，首个检查点前停止时可无锚点。`resume_experiment` 需要已验证的锚点，除非显式设置 `allow_restart_from_scratch=True`；Lease 转 `RELEASE_PENDING` |
 | 存在当前有效 `generation` 的合法 `FAILED` 清单 | **`FAILED`** | 记录错误签名；Lease 转 `RELEASE_PENDING` |
 | 仅有过程检查点，VM 仍存活但通道不可达 | **`UNKNOWN`** | 保持预留，**严禁另开新机** |
 | VM 已确认消失，但存储暂时不可访问 | **`UNKNOWN`** | 延后重试对账，禁止误判 `LOST` |

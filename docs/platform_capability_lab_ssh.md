@@ -48,6 +48,7 @@ ComputeCapabilities(
     supports_port_forward=True,             # [实测 PASS] ssh -N -L 0.51s 建链，90-153 ms 延迟
     max_concurrent_tunnels_per_lease=8,     # [实测 >=3 全通，无 Colab 429 限制]
     supports_cgroup_v2_isolation=True,      # [实测 PASS] 非 root systemd-run --user --scope MemoryMax 原生可用！
+    supports_cgroup_v2_metrics=True,
     supports_subreaper=True,                # [实测 PASS] PR_SET_CHILD_SUBREAPER 可用
     supports_negative_oom_adj=False,        # [实测 FAIL] 普通用户无 CAP_SYS_RESOURCE，沿用抬高训练进程 +500
     allocation=AllocationCapabilities(

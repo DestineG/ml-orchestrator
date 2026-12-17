@@ -53,6 +53,7 @@ ComputeCapabilities(
     supports_port_forward=True,           # [实测 PASS] ssh -N -L via colab ssh --proxy-mode，3.9s 建链
     max_concurrent_tunnels_per_lease=1,   # [实测硬限] 第 2 条报 HTTP 429，重连需 --force
     supports_cgroup_v2_isolation=False,   # [实测 FAIL] /sys/fs/cgroup 为只读，无法建子组（仅可读 memory.current/events）
+    supports_cgroup_v2_metrics=True,
     supports_subreaper=True,              # [实测 PASS] PR_SET_CHILD_SUBREAPER 可用
     supports_negative_oom_adj=False,      # [实测 FAIL] 写 -500 报 EACCES，改用“抬高训练进程 +500”变通
     allocation=AllocationCapabilities(
