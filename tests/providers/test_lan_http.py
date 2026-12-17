@@ -362,10 +362,12 @@ def test_bootstrap(
 def test_sweep_stop_resume(
     tmp_path: Path, server: LanStorageServer, client: LanHttpStorageBackend
 ) -> None:
+    src_root = Path(__file__).resolve().parents[2] / "src"
     script = tmp_path / "train.py"
-    script.write_text("""
-import os,time
+    script.write_text(f"""
+import os,sys,time
 from pathlib import Path
+sys.path.insert(0, {str(src_root)!r})
 from ml_orch.misc.batched_sweep import run_batched_sweep
 
 def work(i):
