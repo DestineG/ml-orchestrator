@@ -120,8 +120,9 @@ class StartJobResponse(HttpMessage):
 
 @dataclass(frozen=True)
 class UpdatePolicyBody(HttpMessage):
-    """Derive monotonic countdowns clamped to lease expiry. Replay the cached
-    receipt for the same Idempotency-Key unless draining or terminal (409).
+    """Derive monotonic countdowns anchored at attempt_start_mono_s, clamped to lease
+    expiry (so budget-only edits never extend runtime). Replay the cached receipt for
+    the same Idempotency-Key unless draining or terminal (409).
     """
 
     fence: GenerationFence
@@ -300,6 +301,12 @@ class SupervisorStateSnapshot(_ExecutionState):
             and self.kill_deadline_mono_s > self.hard_deadline_mono_s
         ):
             raise ValueError("kill deadline exceeds hard deadline")
+        if self.stopped_before_launch and (
+            self.workload_pid is not None
+            or self.workload_pgid is not None
+            or self.workload_start_time_ticks is not None
+        ):
+            raise ValueError("pre-launch stop cannot carry workload process identity")
 
 
 class RuntimeServiceClient(Protocol):

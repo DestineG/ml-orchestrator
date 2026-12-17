@@ -39,10 +39,14 @@ Digest = Annotated[str, ("pattern", "^[0-9a-f]{64}$"), ("maxLength", 64)]
 T = TypeVar("T", bound="Message")
 
 
-def truncate_error_signature(text: str, max_chars: int = 256) -> str:
-    if max_chars < 0:
+def truncate_error_signature(text: str, max_bytes: int = 256) -> str | None:
+    if max_bytes < 0:
         raise ValueError("negative signature limit")
-    return re.sub(r"[\x00-\x1f\x7f]", " ", text).strip()[:max_chars].rstrip()
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", " ", text).strip()
+    if not cleaned or max_bytes == 0:
+        return None
+    out = cleaned.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+    return out or None
 
 
 def canonical_json(value: object) -> bytes:

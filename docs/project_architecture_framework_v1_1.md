@@ -203,6 +203,7 @@ stateDiagram-v2
     [*] --> PENDING
     PENDING --> PREPARING: POST /jobs 202 接单
     PREPARING --> STARTING: 准备完成
+    PREPARING --> STOPPED: 拉起前停止 (stopped_before_launch)
     STARTING --> RUNNING: JobSupervisor 拉起进程
     STARTING --> DRAINING: 收到停止请求
     STARTING --> FAILED: 启动失败

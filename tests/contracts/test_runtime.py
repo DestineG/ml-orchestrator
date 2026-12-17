@@ -274,7 +274,9 @@ def test_wire_primitives() -> None:
         with pytest.raises(ValueError):
             replace(FENCE, lease_id=name)
     assert truncate_error_signature("\x00 abc\nde\x7f") == "abc de"
-    assert truncate_error_signature("界" * 300) == "界" * 256
+    assert truncate_error_signature("   \n\t  ") is None
+    cjk_trunc = truncate_error_signature("界" * 300)
+    assert cjk_trunc is not None and len(cjk_trunc.encode("utf-8")) <= 256
     assert truncate_error_signature("abc", 2) == "ab"
     for request in (START, STOP, UPDATE):
         assert type(request).from_json(request.to_json()) == request
