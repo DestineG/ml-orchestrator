@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import errno
 import os
+import socket
+import sys
 import tarfile
 from dataclasses import replace
 from pathlib import Path
@@ -136,6 +138,7 @@ def test_read_identity(tmp_path: Path) -> None:
 
 
 def exercise(client: StorageProxyClient, tmp: Path) -> None:
+    assert client.capabilities().supports_pregenerated_id
     path = tmp / "src"
     path.write_bytes(b"abc")
     request = UploadRequest(str(path), "p/file", client.pregenerate_id())
@@ -257,7 +260,106 @@ def test_bad_tar(tmp_path: Path, name: str, kind: bytes) -> None:
         member.type = kind
         archive.addfile(member)
     b = LocalDirBackend(tmp_path / "store")
-    ref = b.put_file(str(path), "p/bad")
+    ref = b.put_file(str(path), "p/bad", packaging=ObjectPackaging.TAR)
     with pytest.raises(PathSecurityError):
         proxy(tmp_path, b).download(DownloadRequest(ref, str(tmp_path / "dest")))
     assert not (tmp_path / "dest").exists()
+
+
+def test_immutable_and_visible_partial(tmp_path: Path) -> None:
+    store = LocalDirBackend(tmp_path / "objects")
+    assert store.head("z" * 64) is None
+    path = tmp_path / "payload"
+    path.write_bytes(b"original")
+    first = store.put_file(str(path), "obj")
+    assert store.put_file(str(path), "obj") == first
+    with pytest.raises(StorageConflictError):
+        store.put_file(str(path), "obj", packaging=ObjectPackaging.TAR)
+    path.write_bytes(b"changed")
+    with pytest.raises(StorageConflictError):
+        store.put_file(str(path), "obj")
+    assert store.head(first.object_id) == first
+    faults = FaultInjectingStorageBackend(
+        store, abort_upload_at_bytes=2, visible_uncommitted_blob=True
+    )
+    with pytest.raises(OSError):
+        faults.put_file(str(path), "partial")
+    assert faults.list("partial").items[0].size == 2
+
+
+def test_bundle_and_stream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = LocalDirBackend(tmp_path / "objects")
+    core = proxy(tmp_path, store)
+    root = tmp_path / "bundle"
+    root.mkdir()
+    source = root / "file"
+    source.write_bytes(b"bytes")
+    obj = core.upload(
+        UploadRequest(str(root), "p/bundle", packaging=ObjectPackaging.TAR)
+    )
+    assert obj.ref.packaging == ObjectPackaging.TAR
+    monkeypatch.setattr(
+        "tempfile.TemporaryDirectory", lambda **kw: pytest.fail("staging file")
+    )
+    assert core.upload(UploadRequest(str(source), "p/raw")).ref.size == 5
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX sockets")
+def test_uds_errors(tmp_path: Path) -> None:
+    backend = FaultInjectingStorageBackend(LocalDirBackend(tmp_path / "objects"))
+    path = tmp_path / "sock"
+    if sys.platform == "win32":
+        return
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+        stale.bind(str(path))
+    with UnixSocketStorageProxyServer(path, proxy(tmp_path, backend)):
+        client = UnixSocketStorageProxyClient(path, timeout_s=0.2)
+        assert client.capabilities() == backend.capabilities()
+        root = tmp_path / "ckpt.1"
+        root.mkdir()
+        with pytest.raises(ValueError):
+            client.upload(
+                UploadRequest(str(root), "p/archive", packaging=ObjectPackaging.TAR)
+            )
+        source = root / "file"
+        source.write_bytes(b"x")
+        request = UploadRequest(str(source), "p/raw")
+        backend.disk_full = True
+        with pytest.raises(OSError) as exc:
+            client.upload(request)
+        assert exc.value.errno == errno.ENOSPC
+        backend.disk_full = False
+        backend.upload_delay_s = 0.5
+        with pytest.raises(TimeoutError):
+            client.upload(request)
+
+
+@pytest.mark.parametrize(
+    "field", ["object_id", "backend", "size", "uri", "packaging", "sha256"]
+)
+def test_replay_identity(
+    tmp_path: Path, field: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = FaultInjectingStorageBackend(
+        LocalDirBackend(tmp_path / "objects"), True, True
+    )
+    source = tmp_path / "file"
+    source.write_bytes(b"file")
+    core = proxy(tmp_path, backend)
+    request = UploadRequest(str(source), "p/file", backend.pregenerate_id())
+    ref = core.upload(request).ref
+    bad = {
+        "object_id": "other",
+        "backend": "other",
+        "size": 6,
+        "uri": "p/other",
+        "packaging": ObjectPackaging.TAR,
+        "sha256": "0" * 64,
+    }
+    monkeypatch.setattr(
+        backend,
+        "head",
+        lambda _: ObjectRef.from_dict({**ref.to_dict(), field: bad[field]}),
+    )
+    with pytest.raises(StorageConflictError):
+        core.upload(request)

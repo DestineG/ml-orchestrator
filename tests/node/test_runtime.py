@@ -9,13 +9,16 @@ from collections.abc import Callable
 from dataclasses import replace
 from http.client import HTTPConnection
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlencode
 
 import pytest
 
 from ml_orch.contracts import Message
+from ml_orch.contracts.compute import GPUInfo
 from ml_orch.contracts.enums import AttemptState as State
-from ml_orch.contracts.enums import ManifestKind
+from ml_orch.contracts.enums import IsolationMode, ManifestKind
+from ml_orch.contracts.errors import PolicyFrozenError, StorageIntegrityError
 from ml_orch.contracts.runtime_api import (
     GenerationFence,
     HealthzResponse,
@@ -35,6 +38,8 @@ from ml_orch.contracts.storage import (
     DownloadResponse,
     ManifestDocument,
     StorageProxyPolicy,
+    UploadRequest,
+    UploadResponse,
 )
 from ml_orch.node.runtime_service import RingLogBuffer, RuntimeService
 from ml_orch.node.storage_proxy import StorageProxyCore
@@ -228,6 +233,11 @@ def test_missing_evidence(tmp_path: Path) -> None:
     svc._proc.kill()
     wait(lambda: svc.state == State.UNKNOWN)
     svc.close()
+    recovered = RuntimeService(tmp_path / "node", proxy)
+    with pytest.raises(PolicyFrozenError):
+        recovered.stop_job(StopJobRequest("stop", StopJobBody(F, 1)))
+    assert recovered.state == State.UNKNOWN
+    recovered.close()
     assert not manifests(b, tmp_path)
 
 
@@ -373,7 +383,9 @@ time.sleep(30)
     try:
         wait(lambda: recovered.get_state(Q).latest_object_ref)
         if phase != "PREPARING":
-            assert recovered.wal["pid"] == wal["pid"]
+            assert recovered.wal["launch_token"] == wal["launch_token"]
+            if "pid" in wal:
+                assert recovered.wal["pid"] == wal["pid"]
         assert recovered.start_job(request).state == State.PREPARING
         recovered.stop_job(StopJobRequest("stop", StopJobBody(F, 3)))
         wait(lambda: recovered.state == State.STOPPED)
@@ -385,3 +397,319 @@ time.sleep(30)
         )
     finally:
         recovered.close()
+
+
+def test_lost_responses(tmp_path: Path) -> None:
+    proxy, backend, request = setup_job(
+        tmp_path,
+        SUCCESS
+        + """
+(Path(os.environ['JOB_CKPT'])/'ckpt.1.pt').write_bytes(b'data')
+(Path(os.environ['JOB_OUT'])/'weights').write_bytes(b'model')
+Path(os.environ['JOB_RESULT_FILE']).write_text(json.dumps(dict(metrics={},artifacts=['weights'])))
+""",
+    )
+    backend.simulate_pregenerated_id = backend.simulate_duplicate_names = True
+    backend.timeout_after_commit = True
+    released: list[State] = []
+    root = tmp_path / "node"
+    service = RuntimeService(
+        root,
+        proxy,
+        poll_interval_s=0.1,
+        supports_self_release=True,
+        on_terminal=released.append,
+    )
+    service.start_job(request)
+    try:
+        wait(
+            lambda: (
+                service.wal.get("failure_since")
+                and (service.wal.get("intent") or {}).get("refs")
+            )
+        )
+        pending = service.wal["intent"]
+        assert pending["object_id"] and pending["uploads"][0]["object_id"]
+    finally:
+        service.close()
+    service = RuntimeService(
+        root,
+        proxy,
+        poll_interval_s=0.02,
+        supports_self_release=True,
+        on_terminal=released.append,
+    )
+    try:
+        wait(lambda: released)
+        checkpoint, terminal = manifests(backend, tmp_path)
+        assert (checkpoint.seq, checkpoint.created_at_s) == (
+            pending["seq"],
+            pending["created_at_s"],
+        )
+        assert (
+            terminal.seq == 1
+            and terminal.manifest_kind == ManifestKind.TERMINAL_SUCCEEDED
+        )
+        assert [r.uri for r in terminal.artifacts] == [
+            PREFIX + "/result.json",
+            PREFIX + "/artifacts/weights",
+        ]
+        assert len(backend.list(PREFIX).items) == 5
+    finally:
+        service.close()
+    RuntimeService(
+        root, proxy, supports_self_release=True, on_terminal=released.append
+    ).close()
+    assert released == [State.SUCCEEDED]
+
+
+@pytest.mark.parametrize("mode", ["resume", "stop", "claimed", "reboot"])
+def test_launch_gap(tmp_path: Path, mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy, backend, request = setup_job(tmp_path, SUCCESS)
+    root = tmp_path / "node"
+    svc = RuntimeService(root, proxy)
+    monkeypatch.setattr(svc, "_launch", lambda: None)
+    svc.start_job(request)
+    wait(lambda: svc.state == State.STARTING)
+    svc.close()
+    token = svc.wal["launch_token"]
+    claim = svc.work / "launch_claim.json"
+    assert not claim.exists()
+    if mode == "claimed":
+        claim.write_text(json.dumps({"launch_token": token, "supervisor_pid": 123}))
+    if mode == "stop":
+        svc._save(stop_requested=True)
+    if mode == "reboot":
+        svc._save(boot_id="previous")
+    svc = RuntimeService(root, proxy)
+    try:
+        if mode == "resume":
+            wait(lambda: svc.state == State.SUCCEEDED)
+            assert json.loads(claim.read_bytes())["launch_token"] == token
+            assert svc.logs.read(0, 100).data.count("completed") == 1
+        elif mode == "stop":
+            wait(lambda: svc.state == State.STOPPED)
+            assert manifests(backend, tmp_path)[0].stopped_before_launch
+        else:
+            wait(lambda: svc.state == State.UNKNOWN)
+            assert not manifests(backend, tmp_path)
+    finally:
+        svc.close()
+
+
+def test_stalled_upload(tmp_path: Path) -> None:
+    proxy, backend, request = setup_job(tmp_path)
+    backend.upload_delay_s = 0.8
+    svc = RuntimeService(
+        tmp_path / "node", proxy, storage_failure_tolerance_s=0.15, poll_interval_s=0.02
+    )
+    svc.start_job(request)
+    try:
+        wait(lambda: svc.state == State.DRAINING and (svc.work / "stop").exists())
+        assert svc.oldest_pending_upload_mono_s is not None
+        assert svc.wal["stop_reason"] == "storage_drain"
+        backend.upload_delay_s = 0
+        wait(lambda: svc.state == State.STOPPED)
+    finally:
+        svc.close()
+
+
+def test_final_checkpoint_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy, backend, request = setup_job(
+        tmp_path,
+        SUCCESS
+        + """
+p=Path(os.environ['JOB_CKPT'])
+(p/'ckpt.2.pt').write_bytes(b'abc')
+(p/'latest.pt').touch()
+""",
+    )
+    original = proxy.upload
+    attempts = []
+
+    def upload(req: UploadRequest) -> UploadResponse:
+        if "/checkpoints/" in req.uri:
+            attempts.append(req.uri)
+            if len(attempts) == 1:
+                raise StorageIntegrityError("transport checksum")
+        return original(req)
+
+    monkeypatch.setattr(proxy, "upload", upload)
+    svc = RuntimeService(tmp_path / "node", proxy, poll_interval_s=0.2)
+    svc.start_job(request)
+    try:
+        wait(lambda: svc.state == State.SUCCEEDED)
+        first, last = manifests(backend, tmp_path)
+        assert first.checkpoint_ref == last.resume_anchor and len(attempts) == 2
+    finally:
+        svc.close()
+
+
+def test_log_and_health(tmp_path: Path) -> None:
+    ring = RingLogBuffer()
+    ring.append(("a" * 65400 + chr(0x4E2D) * 100).encode())
+    page = ring.read(0, 65536)
+    assert chr(0xFFFD) not in page.data and page.next_offset == len(page.data.encode())
+    proxy, _, request = setup_job(tmp_path, "print('x'*5000)" + SUCCESS)
+    gpu = GPUInfo("1", "device", 100, True)
+    svc = RuntimeService(
+        tmp_path / "node",
+        proxy,
+        max_disk_log_bytes=100,
+        gpu_probe=lambda: (gpu,),
+        isolation_mode=IsolationMode.PGID,
+    )
+    assert (
+        svc.healthz().gpu_info == (gpu,)
+        and svc.healthz().isolation_mode == IsolationMode.PGID
+    )
+    svc.start_job(request)
+    try:
+        wait(lambda: svc.state == State.SUCCEEDED)
+        assert svc.log_path.stat().st_size <= 100
+        assert svc.logs.read(0, 1000).truncated and svc.logs.next_offset > 5000
+    finally:
+        svc.close()
+
+
+def test_cli(tmp_path: Path) -> None:
+    _, backend, request = setup_job(tmp_path, SUCCESS)
+    with subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "ml_orch.node.runtime_service",
+            "--port",
+            "0",
+            "--state-dir",
+            str(tmp_path / "node"),
+            "--storage-root",
+            str(tmp_path / "store"),
+        ],
+        stdout=subprocess.PIPE,
+    ) as proc:
+        try:
+            assert proc.stdout
+            port = int(proc.stdout.readline().split(b":")[-1])
+            conn = HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/healthz")
+            HealthzResponse.from_json(conn.getresponse().read()).require_compatible()
+            conn.request(
+                "POST", "/jobs", request.body.to_json(), {"Idempotency-Key": "cli"}
+            )
+            response = conn.getresponse()
+            assert response.status == 202
+            response.read()
+            conn.close()
+            wait(lambda: backend.list(PREFIX + "/manifest.").items)
+            assert (
+                manifests(backend, tmp_path)[0].manifest_kind
+                == ManifestKind.TERMINAL_SUCCEEDED
+            )
+        finally:
+            proc.terminate()
+
+
+def test_prepare_retry_and_post_spawn_wal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy, backend, req = setup_job(tmp_path, SUCCESS)
+    original = proxy.download
+    attempts = 0
+
+    def fetch(request: DownloadRequest) -> DownloadResponse:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise TimeoutError()
+        return original(request)
+
+    monkeypatch.setattr(proxy, "download", fetch)
+    svc = RuntimeService(tmp_path / "node", proxy, poll_interval_s=0.02)
+    save = svc._save
+
+    def fail_pid(**changes: Any) -> None:
+        if set(changes) == {"pid"}:
+            raise OSError("full")
+        save(**changes)
+
+    monkeypatch.setattr(svc, "_save", fail_pid)
+    svc.start_job(req)
+    try:
+        wait(lambda: svc.state == State.SUCCEEDED)
+        assert attempts == 2 and not svc.wal.get("prepare_error")
+        assert len(manifests(backend, tmp_path)) == 1
+    finally:
+        svc.close()
+
+
+def test_prepare_error_beats_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy, backend, req = setup_job(tmp_path)
+    svc = RuntimeService(tmp_path / "node", proxy)
+
+    def prepare() -> None:
+        svc.stop_job(StopJobRequest("stop", StopJobBody(F, 1)))
+        raise ValueError("bad input")
+
+    monkeypatch.setattr(svc, "_prepare", prepare)
+    svc.start_job(req)
+    try:
+        wait(lambda: svc.state == State.FAILED)
+        assert manifests(backend, tmp_path)[0].error_signature == "bad input"
+    finally:
+        svc.close()
+
+
+def test_checkpoint_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy, _, req = setup_job(tmp_path)
+    svc = RuntimeService(tmp_path / "node", proxy)
+    monkeypatch.setattr(svc, "_start_runner", lambda: None)
+    svc.start_job(req)
+    root = svc.work / "ckpt"
+    root.mkdir()
+    (root / "unversioned.pt").touch()
+    (root / "ckpt.1.pt").touch()
+    (root / "vanish.tmp").touch()
+    if sys.platform == "linux":
+        (root / "latest.pt").symlink_to("ckpt.1.pt")
+    original = Path.lstat
+
+    def lstat(path: Path) -> Any:
+        if path.name == "vanish.tmp":
+            raise FileNotFoundError()
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    calls = []
+
+    def mutated(request: UploadRequest) -> UploadResponse:
+        calls.append(request)
+        raise StorageIntegrityError("local mutation: source changed")
+
+    monkeypatch.setattr(proxy, "upload", mutated)
+    try:
+        svc._checkpoints()
+        svc._checkpoints()
+        assert len(calls) == 1 and svc.wal["rejected_checkpoints"] == ["ckpt.1.pt"]
+    finally:
+        svc.close()
+
+
+def test_gpu_visibility(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ml_orch.node.runtime_service import _gpu_probe
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    monkeypatch.setattr(
+        subprocess, "check_output", lambda *a, **kw: "0, A, 10\n1, B, 20"
+    )
+    assert _gpu_probe() == (GPUInfo("1", "B", 20 * 1048576, True),)
+
+    def unavailable(*a: Any, **kw: Any) -> str:
+        raise FileNotFoundError()
+
+    monkeypatch.setattr(subprocess, "check_output", unavailable)
+    assert _gpu_probe() == ()

@@ -105,3 +105,95 @@ def test_watchdog(tmp_path: Path, mode: str) -> None:
             state.exit_code
             == {"clean": 0, "failed": 78, "graceful": 75, "authorized": 75}[mode]
         )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux process groups")
+@pytest.mark.parametrize("broken", [False, True])
+def test_descendants_and_io_failure(tmp_path: Path, broken: bool) -> None:
+    control = tmp_path / "control"
+    snap = tmp_path / "state"
+    stop = tmp_path / "stop"
+    now = time.monotonic()
+    control.write_text(
+        json.dumps(
+            {
+                "policy_rev": 0,
+                "authorized_deadline_mono_s": now + 0.7,
+                "hard_deadline_mono_s": now + 1.2,
+                "stop_requested": False,
+                "stop_reason": None,
+                "kill_deadline_mono_s": None,
+            }
+        )
+    )
+    script = """
+import os,sys,time
+from pathlib import Path
+pid=os.fork()
+if not pid:
+    time.sleep(20)
+    sys.exit(0)
+Path("child").write_text(str(pid))
+Path("score").write_text(Path(f"/proc/{pid}/oom_score_adj").read_text())
+""" + ("time.sleep(20)" if broken else "")
+    config = {
+        "fence": {"lease_id": "l", "attempt_id": "a", "generation": 1},
+        "cwd": str(tmp_path),
+        "env": {"JOB_STOP_FILE": str(stop)},
+        "argv": [sys.executable, "-c", script],
+        "state_path": str(snap),
+        "control_path": str(control),
+        "lock_path": str(tmp_path / "lock"),
+        "stdout_path": str(tmp_path / "out"),
+        "stderr_path": str(tmp_path / "err"),
+    }
+    runner = """
+from ml_orch.node import job_supervisor as j
+import json,sys,errno
+config=json.loads(sys.argv[1])
+if sys.argv[2]=="True":
+    original=j.atomic_write
+    def write(path,data):
+        if str(path)==config["state_path"]:
+            raise OSError(errno.ENOSPC,"full")
+        original(path,data)
+    j.atomic_write=write
+    j.Path.touch=lambda *a,**kw: (_ for _ in ()).throw(OSError(errno.ENOSPC,"full"))
+sys.exit(j.supervise(config))
+"""
+    subprocess.run(
+        [sys.executable, "-c", runner, json.dumps(config), str(broken)],
+        check=True,
+        timeout=5,
+    )
+    assert int((tmp_path / "score").read_text()) == 500
+    assert not Path("/proc", (tmp_path / "child").read_text()).exists()
+    if broken:
+        assert time.monotonic() >= now + 1.2 and not snap.exists()
+    else:
+        assert SupervisorStateSnapshot.from_json(snap.read_bytes()).exit_code == 0
+
+
+def test_stale_launch_fence(tmp_path: Path) -> None:
+    control = tmp_path / "control"
+    control.write_text(
+        json.dumps(
+            {
+                "launch_token": "current",
+                "body": {"fence": {"generation": 2}},
+                "state": "STARTING",
+            }
+        )
+    )
+    config = {
+        "launch_token": "current",
+        "fence": {"generation": 1},
+        "lock_path": str(tmp_path / "lock"),
+        "control_path": str(control),
+        "state_path": str(tmp_path / "state"),
+        "env": {"JOB_STOP_FILE": str(tmp_path / "stop")},
+    }
+    assert job_supervisor.supervise(config) == 1
+    config["launch_token"] = "stale"
+    assert job_supervisor.supervise(config) == 1
+    assert not (tmp_path / "launch_claim.json").exists()
