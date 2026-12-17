@@ -1,0 +1,285 @@
+"""Reconcile provider inventory and immutable storage facts against the current fence."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from ml_orch.contracts.compute import ComputeProvider
+from ml_orch.contracts.enums import AttemptState as A
+from ml_orch.contracts.enums import EventKind
+from ml_orch.contracts.enums import LeaseState as L
+from ml_orch.contracts.enums import ManifestKind as M
+from ml_orch.contracts.enums import ProviderInstanceState as P
+from ml_orch.contracts.errors import (
+    MlOrchError,
+    StorageIncompleteListError,
+    StorageIntegrityError,
+)
+from ml_orch.contracts.spec_policy import TrackState
+from ml_orch.contracts.storage import ManifestDocument, ObjectRef, StorageBackend
+
+from .broker import HttpBroker
+from .ledger import ControlStateStore, LeaseRecord
+from .state_machines import AttemptStateMachine
+
+
+def verify(storage: StorageBackend, ref: ObjectRef, *, read: bool = False) -> bytes:
+    """Hash the downloaded bytes independently of backend checksum support."""
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "object"
+        storage.get_file(ref, str(path))
+        digest = hashlib.sha256()
+        with path.open("rb") as f:
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(block)
+        if path.stat().st_size != ref.size or digest.hexdigest() != ref.sha256:
+            raise StorageIntegrityError(ref.object_id)
+        return path.read_bytes() if read else b""
+
+
+class Reconciler:
+    def __init__(
+        self,
+        provider: ComputeProvider,
+        storage: StorageBackend,
+        store: ControlStateStore,
+        broker: HttpBroker | None = None,
+    ) -> None:
+        self.provider = provider
+        self.storage = storage
+        self.store = store
+        self.broker = broker
+
+    def reconcile_allocation(self, request_id: str) -> LeaseRecord:
+        with self.store.lock:
+            lease = self.store.data.leases[request_id]
+            if lease.state is not L.ALLOCATION_UNKNOWN:
+                return lease
+            try:
+                desc = self.provider.reconcile(request_id)
+            except (MlOrchError, OSError):
+                return lease
+            if desc:
+                if desc.request_id != request_id:
+                    return lease
+                lease = replace(lease.transition(L.BOOTSTRAPPING), descriptor=desc)
+            else:
+                caps = self.provider.capabilities().allocation
+                if not caps.supports_authoritative_absence:
+                    return lease
+                if caps.supports_idempotent_allocate:
+                    lease = replace(lease.transition(L.ALLOCATING), acquire_sent=False)
+                else:
+                    lease = lease.transition(L.RELEASE_PENDING).transition(L.RELEASED)
+            failed = None
+            if lease.state is L.RELEASED:
+                failed = next(
+                    (
+                        replace(a, state=A.FAILED, error_signature="allocation absent")
+                        for a in self.store.data.attempts.values()
+                        if a.request_id == request_id
+                    ),
+                    None,
+                )
+            self.store.save(lease=lease, attempt=failed)
+            return lease
+
+    def release(self, request_id: str) -> LeaseRecord:
+        with self.store.lock:
+            lease = self.store.data.leases[request_id]
+            key = lease.lease_id
+            if lease.state is not L.RELEASE_PENDING or not key:
+                return lease
+            try:
+                if self.broker:
+                    self.broker.disconnect(key)
+            except (OSError, MlOrchError, RuntimeError):
+                pass
+            try:
+                self.provider.release(key)
+            except (OSError, MlOrchError, RuntimeError):
+                pass  # The acknowledgement may have been lost.
+            try:
+                state = self.provider.inspect(key).state
+            except (OSError, MlOrchError, RuntimeError):
+                state = P.UNKNOWN
+            if (
+                state is P.UNKNOWN
+                and self.provider.capabilities().allocation.supports_authoritative_absence
+            ):
+                try:
+                    if all(d.lease_id != key for d in self.provider.list()):
+                        state = P.ABSENT
+                except (OSError, MlOrchError, RuntimeError):
+                    pass
+            if state is P.ABSENT:
+                lease = lease.transition(L.RELEASED)
+                self.store.save(lease=lease)
+            return lease
+
+    def _manifests(self, track_id: str) -> list[tuple[ManifestDocument, ObjectRef]]:
+        t, a, l = self.store.current(track_id)
+        fence = a.fence(l)
+        prefix = f"tracks/{track_id}/attempts/{a.attempt_id}/"
+        docs = []
+        for item in self.storage.list(prefix).require_complete():
+            name = item.uri.rsplit("/", 1)[-1]
+            if not name.startswith("manifest.") or not name.endswith(".json"):
+                continue
+            ref = self.storage.head(item.object_id)
+            if (
+                not ref
+                or ref.object_id != item.object_id
+                or (item.sha256 and item.sha256 != ref.sha256)
+            ):
+                raise StorageIncompleteListError(item.object_id)
+            doc = ManifestDocument.from_json(verify(self.storage, ref, read=True))
+            if (
+                doc.track_id,
+                doc.attempt_id,
+                doc.generation,
+                doc.lease_id,
+                doc.spec_sha256,
+            ) == (
+                track_id,
+                fence.attempt_id,
+                fence.generation,
+                fence.lease_id,
+                t.spec.compute_spec_sha256(),
+            ):
+                docs.append((doc, ref))
+        return sorted(
+            docs, key=lambda pair: (pair[0].seq, pair[1].object_id), reverse=True
+        )
+
+    def check_conflict(self, track_id: str) -> bool:
+        """A later listing can reveal conflicting facts after initial promotion."""
+        t, a, _ = self.store.current(track_id)
+        if a.state is A.FROZEN_CONFLICT:
+            return True
+        if not a.terminal:
+            return False
+        before = self.store.state(track_id)
+        for doc, _ref in self._manifests(track_id):
+            if doc.manifest_kind is M.CHECKPOINT:
+                continue
+            if (
+                replace(doc, seq=a.terminal.seq, created_at_s=a.terminal.created_at_s)
+                != a.terminal
+            ):
+                self.store.save(
+                    track=replace(
+                        t,
+                        result=(),
+                        latest_manifest_ref=None,
+                        resume_anchor=a.resume_from,
+                    ),
+                    attempt=replace(a, state=A.FROZEN_CONFLICT),
+                )
+                if self.broker:
+                    self.broker.changes(before)
+                return True
+        return False
+
+    def reconcile_track(
+        self, track_id: str, *, channel_reachable: bool = False
+    ) -> TrackState:
+        with self.store.lock:
+            before = self.store.state(track_id)
+            _t, a, l = self.store.current(track_id)
+            if l.state is L.ALLOCATION_UNKNOWN:
+                self.reconcile_allocation(l.request_id)
+            elif l.state in (L.RELEASE_PENDING, L.RELEASED):
+                try:
+                    self.check_conflict(track_id)
+                except (OSError, MlOrchError, ValueError, RuntimeError) as exc:
+                    if self.broker:
+                        self.broker.emit(track_id, EventKind.STORAGE_WARNING, str(exc))
+                before = self.store.state(track_id)
+                if l.state is L.RELEASE_PENDING:
+                    self.release(l.request_id)
+            elif (
+                l.state in (L.OCCUPIED, L.UNKNOWN) and a.state is not A.FROZEN_CONFLICT
+            ):
+                self._adjudicate(track_id, channel_reachable)
+            if self.broker:
+                self.broker.changes(before)
+            return self.store.state(track_id)
+
+    def _adjudicate(self, key: str, reachable: bool) -> None:
+        t, a, lease = self.store.current(key)
+        fence = a.fence(lease)
+        try:
+            docs = self._manifests(key)
+            terminals = [
+                pair for pair in docs if pair[0].manifest_kind is not M.CHECKPOINT
+            ]
+            if terminals:
+                doc, ref = terminals[0]
+                # Sequence and writing time may differ for equivalent re-publications.
+                if any(
+                    replace(other, seq=doc.seq, created_at_s=doc.created_at_s) != doc
+                    for other, _ in terminals[1:]
+                ):
+                    self.store.save(attempt=replace(a, state=A.FROZEN_CONFLICT))
+                    return
+                for artifact in doc.artifacts:
+                    verify(self.storage, artifact)
+                if doc.resume_anchor:
+                    verify(self.storage, doc.resume_anchor)
+                state = {
+                    M.TERMINAL_SUCCEEDED: A.SUCCEEDED,
+                    M.TERMINAL_STOPPED: A.STOPPED,
+                    M.TERMINAL_FAILED: A.FAILED,
+                }[doc.manifest_kind]
+                t = replace(
+                    t,
+                    latest_manifest_ref=ref,
+                    result=doc.artifacts if state is A.SUCCEEDED else (),
+                    resume_anchor=doc.resume_anchor or t.resume_anchor,
+                )
+                a = replace(a, terminal=doc, error_signature=doc.error_signature)
+            else:
+                try:
+                    absent = self.provider.inspect(fence.lease_id).state is P.ABSENT
+                except (OSError, MlOrchError, RuntimeError):
+                    absent = False
+                if not absent and reachable:
+                    return
+                state = A.LOST if absent else A.UNKNOWN
+            if state in (A.LOST, A.FAILED, A.UNKNOWN):
+                for checkpoint, manifest in docs:
+                    if checkpoint.checkpoint_ref and checkpoint.seq > a.checkpoint_seq:
+                        try:
+                            verify(self.storage, checkpoint.checkpoint_ref)
+                        except (FileNotFoundError, StorageIntegrityError):
+                            continue  # Retention may have removed a checkpoint.
+                        a = replace(a, checkpoint_seq=checkpoint.seq)
+                        t = replace(
+                            t,
+                            resume_anchor=checkpoint.checkpoint_ref,
+                            latest_manifest_ref=t.latest_manifest_ref
+                            if terminals
+                            else manifest,
+                        )
+                        break
+        except (OSError, MlOrchError, ValueError, RuntimeError) as exc:
+            if self.broker:
+                self.broker.emit(key, EventKind.STORAGE_WARNING, str(exc))
+            if reachable:
+                try:
+                    if self.provider.inspect(fence.lease_id).state is not P.ABSENT:
+                        return
+                except (OSError, MlOrchError, RuntimeError):
+                    return
+            t, a, lease = self.store.current(key)
+            state = A.UNKNOWN
+        target = (
+            L.RELEASE_PENDING if AttemptStateMachine.is_terminal(state) else L.UNKNOWN
+        )
+        if lease.state != target:
+            lease = lease.transition(target)
+        self.store.save(track=t, attempt=replace(a, state=state), lease=lease)
