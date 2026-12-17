@@ -656,3 +656,82 @@ def test_deferred_delete(
         assert head.result() == ref
     server.close()
     assert not blob.exists() and not server._deferred
+
+
+def test_sweep_rejects_float_overflow_resume_before_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resume = tmp_path / "resume.json"
+    resume.write_text('{"1": 1e999}', encoding="utf-8")
+    progress = tmp_path / "progress.json"
+    monkeypatch.setenv("JOB_CKPT", str(tmp_path))
+    monkeypatch.setenv("JOB_PROGRESS_FILE", str(progress))
+    monkeypatch.setenv("JOB_STOP_FILE", str(tmp_path / "stop"))
+    monkeypatch.setenv("JOB_OUT", str(tmp_path))
+    monkeypatch.setenv("JOB_RESULT_FILE", str(tmp_path / "result.json"))
+    monkeypatch.setenv("JOB_RESUME_FROM", str(resume))
+    called = False
+
+    def worker(_item: int) -> int:
+        nonlocal called
+        called = True
+        return 1
+
+    with pytest.raises(ValueError, match="nonfinite"):
+        run_batched_sweep([1, 2], worker, checkpoint_interval=2)
+    assert not called and not progress.exists()
+
+
+def test_close_aborts_stalled_put_for_clean_restart(server: LanStorageServer) -> None:
+    oid = "a" * 32
+    sock = socket.create_connection(("127.0.0.1", server.port), timeout=5)
+    try:
+        req = (
+            f"PUT /v1/objects/{oid}?uri=stalled&packaging=file HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{server.port}\r\n"
+            f"Authorization: Bearer {TOKEN}\r\n"
+            "Content-Length: 1048576\r\n\r\n"
+            "partial"
+        ).encode()
+        sock.sendall(req)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not list((server.root / "tmp").glob("*.part")):
+            time.sleep(0.02)
+        server.close()
+    finally:
+        sock.close()
+    restarted = LanStorageServer(server.root, TOKEN)
+    try:
+        assert not list((server.root / "tmp").glob("*.part"))
+    finally:
+        restarted.close()
+
+
+def test_failed_upload_closes_tempdir_source_handle(tmp_path: Path) -> None:
+    import tempfile
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+
+    def rst_peer() -> None:
+        conn, _ = srv.accept()
+        conn.recv(4096)
+        conn.close()
+
+    t = threading.Thread(target=rst_peer, daemon=True)
+    t.start()
+    try:
+        client = LanHttpStorageBackend(
+            f"http://127.0.0.1:{port}", TOKEN, max_retries=0, base_backoff_s=0
+        )
+        with tempfile.TemporaryDirectory() as td:
+            blob = Path(td) / "data.bin"
+            blob.write_bytes(b"x" * (2 * 1024 * 1024))
+            with pytest.raises(OSError):
+                client.put_file(str(blob), "x", object_id="b" * 32)
+        assert not Path(td).exists()
+    finally:
+        srv.close()
+        t.join(timeout=2)

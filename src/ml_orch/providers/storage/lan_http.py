@@ -202,17 +202,22 @@ class LanHttpStorageBackend:
                 yield block
 
         try:
-            conn.request(
-                method,
-                self._prefix + "/v1/" + path,
-                upload(body) if body is not None and not self._secure else body,
-                headers,
-            )
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            # An early rejection (e.g. 401 or 413) can close the upload socket.
-            if body is None:
-                raise
-        return conn.getresponse()
+            try:
+                conn.request(
+                    method,
+                    self._prefix + "/v1/" + path,
+                    upload(body) if body is not None and not self._secure else body,
+                    headers,
+                )
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                # An early rejection (e.g. 401 or 413) can close the upload socket.
+                if body is None:
+                    raise
+            return conn.getresponse()
+        finally:
+            close = getattr(body, "close", None)
+            if callable(close):
+                close()
 
     def _data(self, path: str, method: str = "GET") -> dict[str, Any]:
         def fetch(conn: http.HTTPConnection, attempt: int) -> dict[str, Any]:
@@ -284,9 +289,10 @@ class LanHttpStorageBackend:
             digest = hashlib.sha256()
 
             remaining = size
+            finished = False
 
             def chunks() -> Iterator[bytes]:
-                nonlocal remaining
+                nonlocal remaining, finished
                 with source.open("rb") as stream:
                     while remaining:
                         block = stream.read(min(_CHUNK, remaining))
@@ -297,14 +303,16 @@ class LanHttpStorageBackend:
                         yield block
                     if stream.read(1):
                         raise StorageIntegrityError("source grew")
+                    finished = True
 
             with self._request(conn, "PUT", path, chunks(), size) as response:
                 retry_conflict = (
                     response.status == 409 and object_id is None and attempt > 0
                 )
-                if retry_conflict and remaining:
+                if retry_conflict and not finished:
                     digest = hashlib.sha256()
                     remaining = size
+                    finished = False
                     for _ in chunks():
                         pass
                 expected = ObjectRef(
@@ -315,6 +323,8 @@ class LanHttpStorageBackend:
                         return expected
                     raise StorageConflictError()
                 _check(response, 201)
+                if remaining or not finished:
+                    raise StorageIntegrityError("incomplete upload")
                 if _ref(_json(response)) != expected:
                     raise StorageIntegrityError()
                 return expected

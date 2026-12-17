@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
@@ -20,6 +21,13 @@ _Item = TypeVar("_Item")
 
 def _reject_nonfinite(value: str) -> None:
     raise ValueError(f"nonfinite JSON value: {value}")
+
+
+def _parse_finite_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError(f"nonfinite JSON float: {value}")
+    return parsed
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -58,6 +66,7 @@ def run_batched_sweep(
         json.loads(
             Path(resume).read_bytes(),
             parse_constant=_reject_nonfinite,
+            parse_float=_parse_finite_float,
             object_pairs_hook=_unique,
         )
         if resume
@@ -65,6 +74,8 @@ def run_batched_sweep(
     )
     if not isinstance(results, dict):
         raise TypeError("invalid sweep checkpoint")
+    if resume:
+        json.dumps(results, allow_nan=False)
     seen: set[str] = set()
     saved = len(results)
 

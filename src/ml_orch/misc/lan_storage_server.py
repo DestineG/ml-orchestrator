@@ -83,6 +83,7 @@ class LanStorageServer(ThreadingHTTPServer):
             raise ValueError("symlink data directory")
         self._slots = threading.Semaphore(max_connections)
         self._handlers: set[threading.Thread] = set()
+        self._sockets: set[socket.socket] = set()
         self._deferred: set[Path] = set()
         self.root = Path(data_dir).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -130,13 +131,18 @@ class LanStorageServer(ThreadingHTTPServer):
         client_address: tuple[str, int],
     ) -> None:
         thread = threading.current_thread()
+        sock = request if isinstance(request, socket.socket) else None
         with self.guard:
             self._handlers.add(thread)
+            if sock is not None:
+                self._sockets.add(sock)
         try:
             super().process_request_thread(request, client_address)
         finally:
             with self.guard:
-                self._handlers.remove(thread)
+                self._handlers.discard(thread)
+                if sock is not None:
+                    self._sockets.discard(sock)
             self._slots.release()
 
     def _restore(self, namespace: str | None) -> None:
@@ -255,9 +261,15 @@ class LanStorageServer(ThreadingHTTPServer):
         self.server_close()
         if self._thread:
             self._thread.join()
-        deadline = time.monotonic() + 1
         with self.guard:
             handlers = self._handlers.copy()
+            sockets = self._sockets.copy()
+        for sock in sockets:
+            with suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with suppress(OSError):
+                sock.close()
+        deadline = time.monotonic() + 2
         for thread in handlers:
             thread.join(max(0, deadline - time.monotonic()))
         # Daemon handlers may still be receiving bytes. Fence further mutations.
@@ -516,7 +528,7 @@ class _Handler(BaseHTTPRequestHandler):
             with s.guard:
                 ref = s.index.get(oid)
             if ref is None:
-                return self._send(500 if meta.exists() else 404)
+                return self._send(500 if os.path.lexists(meta) else 404)
             if blob.is_symlink() or blob.parent.is_symlink():
                 return self._send(500)
             flags = (
