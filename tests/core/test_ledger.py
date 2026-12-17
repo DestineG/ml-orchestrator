@@ -65,13 +65,15 @@ def test_budget_race_and_recovery(tmp_path: Path) -> None:
     assert len(admitted) == 2
     assert ledger.available == 0
     p.deduct_billing(2)
-    ledger.record_billed_delta(admitted[0], 2, snapshot=p.get_billing())
-    ledger.record_billed_delta(None, 0.5)
+    ledger.record_billed_delta(
+        admitted[0], 2, observation_id="charge", snapshot=p.get_billing()
+    )
+    ledger.record_billed_delta(admitted[0], 2, observation_id="charge")
     ledger.store.path.with_suffix(".tmp").write_bytes(b"incomplete")
     recovered = BudgetLedger(ControlStateStore(tmp_path))
     assert recovered.store.data == ledger.store.data
     assert recovered.account_balance == 9 and recovered.available == 0
-    assert recovered.store.data.unattributed_cu == 0.5
+    assert recovered.store.data.billing_scopes["default"].unattributed_cu == 0
     assert recovered.store.data.leases[admitted[0]].reserved_remaining == 3
     with pytest.raises(BudgetExceededError):
         recovered.reserve("another", 0.01)
@@ -135,7 +137,7 @@ def test_process_admission_serialized(tmp_path: Path) -> None:
     assert not list(tmp_path.glob("control.*.tmp"))
 
 
-def test_billing_distribution_and_excess(tmp_path: Path) -> None:
+def test_billing_unattributed_and_replay(tmp_path: Path) -> None:
     ledger = BudgetLedger(ControlStateStore(tmp_path))
     initial = MockComputeProvider(balance=20).get_billing()
     ledger.update_account(initial)
@@ -151,8 +153,15 @@ def test_billing_distribution_and_excess(tmp_path: Path) -> None:
     recovered.update_account(replace(snapshot, balance=0))
     recovered.update_account(initial)
     d = recovered.store.data
-    assert d.billing == snapshot and d.last_account_balance == 8
-    assert d.last_billing_observed_at_s == snapshot.observed_at_s
-    assert d.unattributed_cu == 2
-    assert d.leases["closed"].billed_since_reserve == 0
-    assert d.leases["a"].billed_since_reserve == d.leases["b"].billed_since_reserve == 5
+    scope = d.billing_scopes["default"]
+    assert scope.billing == snapshot and scope.account_balance == 8
+    assert scope.last_observed_at_s == snapshot.observed_at_s
+    assert scope.unattributed_cu == 12
+    assert all(l.billed_since_reserve == 0 for l in d.leases.values())
+    assert recovered.available == -2
+    with pytest.raises(ValueError):
+        recovered.record_billed_delta("a", 13, observation_id="excess")
+    recovered.record_billed_delta("a", 3, observation_id="debit")
+    recovered.record_billed_delta("b", 3, observation_id="debit")
+    assert recovered.available == 1
+    assert recovered.store.data.billing_scopes["default"].unattributed_cu == 9

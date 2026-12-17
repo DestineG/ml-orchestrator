@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
@@ -18,16 +18,18 @@ from ml_orch.contracts.compute import (
 from ml_orch.contracts.enums import AttemptState as A
 from ml_orch.contracts.enums import BillingUnit as B
 from ml_orch.contracts.enums import EventKind as E
-from ml_orch.contracts.enums import IsolationMode
+from ml_orch.contracts.enums import IsolationMode, StorageVisibility, TargetState
 from ml_orch.contracts.enums import LeaseState as L
 from ml_orch.contracts.errors import (
     BudgetExceededError,
     GenerationConflictError,
     HardwareIncompatibleError,
+    IdempotencyConflictError,
     MlOrchError,
     PolicyFrozenError,
     PolicyRevConflictError,
     StorageIntegrityError,
+    TargetUnavailableError,
     UnsupportedCapabilityError,
 )
 from ml_orch.contracts.spec_policy import (
@@ -38,10 +40,17 @@ from ml_orch.contracts.spec_policy import (
 )
 from ml_orch.contracts.storage import ObjectRef, StorageBackend
 
-from .broker import HttpBroker
-from .ledger import AttemptRecord, BudgetLedger, ControlStateStore, TrackRecord
+from .broker import HttpBroker, InvalidRequestError
+from .ledger import (
+    AttemptRecord,
+    BillingScopeState,
+    BudgetLedger,
+    ControlStateStore,
+    TrackRecord,
+)
 from .reconciler import Reconciler, verify
 from .state_machines import AttemptStateMachine
+from .targets import ExecutionTarget, TargetRecord
 
 Inputs = tuple[ObjectRef, tuple[ObjectRef, ...], ObjectRef | None]
 
@@ -49,10 +58,12 @@ Inputs = tuple[ObjectRef, tuple[ObjectRef, ...], ObjectRef | None]
 class LocalControlService(ControlService):
     def __init__(
         self,
-        provider: ComputeProvider,
-        storage: StorageBackend,
-        state_dir: str | Path | ControlStateStore,
+        provider: ComputeProvider | None = None,
+        storage: StorageBackend | None = None,
+        state_dir: str | Path | ControlStateStore | None = None,
         *,
+        targets: Iterable[ExecutionTarget] | None = None,
+        startup_margin_s: float = 0,
         input_resolver: Callable[[ExperimentSpec], Inputs] | None = None,
         bootstrap_config: NodeBootstrapConfig | None = None,
         remote_port: int = 8080,
@@ -60,6 +71,8 @@ class LocalControlService(ControlService):
         drain_timeout_s: int = 60,
         broker: HttpBroker | None = None,
     ) -> None:
+        if state_dir is None or (provider is None) != (storage is None):
+            raise ValueError("state_dir and paired adapters required")
         self.provider = provider
         self.storage = storage
         self.store = (
@@ -67,19 +80,160 @@ class LocalControlService(ControlService):
             if isinstance(state_dir, ControlStateStore)
             else ControlStateStore(state_dir)
         )
-        self.ledger = BudgetLedger(self.store, safety_buffer=safety_buffer)
+        self._targets: dict[str, ExecutionTarget] = {}
+        self._default: str | None = None
+        self.ledger = BudgetLedger(self.store)
         self.broker = broker or HttpBroker(
             provider, self.store, remote_port=remote_port
         )
-        if self.broker.store is not self.store or self.broker.provider is not provider:
+        if self.broker.store is not self.store or (
+            provider is not None and self.broker.provider is not provider
+        ):
             raise ValueError("broker must share provider and state store")
-        self.reconciler = Reconciler(provider, storage, self.store, self.broker)
+        self.broker.resolver = self
+        self.reconciler = Reconciler(self, self.store, self.broker)
         self.input_resolver = input_resolver
-        self._inputs: dict[str, Inputs] = {}
+        self._inputs: dict[tuple[str, str], Inputs] = {}
         self.bootstrap_config = bootstrap_config or NodeBootstrapConfig(
             ("python3", "-m", "ml_orch.node.runtime_service")
         )
-        self.drain_timeout_s = drain_timeout_s
+        if provider is not None and storage is not None:
+            self.add_target(
+                ExecutionTarget(
+                    "default",
+                    provider,
+                    storage,
+                    remote_port=remote_port,
+                    drain_timeout_s=drain_timeout_s,
+                    safety_buffer=safety_buffer or 0,
+                    startup_margin_s=startup_margin_s,
+                ),
+                default=True,
+            )
+        for target in targets or ():
+            self.add_target(target)
+
+    def add_target(
+        self, target: ExecutionTarget, *, default: bool = False
+    ) -> TargetRecord:
+        record = target.record()
+        key = record.target_id
+        with self.store.lock:
+            d = self.store.data
+            if not d.targets and "default" in d.billing_scopes:
+                if key != "default":
+                    raise ValueError("register the legacy default target first")
+                d = replace(
+                    d,
+                    billing_scopes={record.billing_scope: d.billing_scopes["default"]},
+                    leases={
+                        k: replace(l, billing_scope=record.billing_scope)
+                        for k, l in d.leases.items()
+                    },
+                )
+            old = d.targets.get(key)
+            if old:
+                if (
+                    old.state is TargetState.REMOVED
+                    or replace(old, state=TargetState.ACTIVE) != record
+                ):
+                    raise ValueError("target ID removed or identity mismatch")
+                record = old
+            scope = d.billing_scopes.get(
+                record.billing_scope, BillingScopeState(record.billing_unit)
+            )
+            if scope.billing_unit != record.billing_unit:
+                raise ValueError("billing unit mismatch")
+            scope = replace(
+                scope, safety_buffer=max(scope.safety_buffer, target.safety_buffer)
+            )
+            self.store.commit(
+                replace(
+                    d,
+                    targets={**d.targets, key: record},
+                    billing_scopes={**d.billing_scopes, record.billing_scope: scope},
+                )
+            )
+            if default:
+                self._default = key
+            if default or not self._targets:
+                self.ledger = BudgetLedger(
+                    self.store, billing_scope=record.billing_scope
+                )
+            self._targets[key] = target
+            return record
+
+    def list_targets(self) -> list[TargetRecord]:
+        with self.store.lock:
+            return list(self.store.data.targets.values())
+
+    def drain_target(self, target_id: str) -> TargetRecord:
+        return self._transition(target_id, TargetState.DRAINING)
+
+    def remove_target(self, target_id: str) -> TargetRecord:
+        return self._transition(target_id, TargetState.REMOVED)
+
+    def _transition(self, key: str, state: TargetState) -> TargetRecord:
+        with self.store.lock:
+            d = self.store.data
+            old = d.targets[key]
+            if old.state is TargetState.REMOVED:
+                raise ValueError("removed target")
+            if state is TargetState.REMOVED and any(
+                l.target_id == key and l.state is not L.RELEASED
+                for l in d.leases.values()
+            ):
+                raise GenerationConflictError("unsettled leases")
+            record = replace(old, state=state)
+            self.store.commit(replace(d, targets={**d.targets, key: record}))
+            if state is TargetState.REMOVED:
+                self._targets.pop(key, None)
+                if self._default == key:
+                    self._default = None
+            return record
+
+    def resolve(self, target_id: str) -> ExecutionTarget:
+        with self.store.lock:
+            if (
+                target_id not in self._targets
+                or self.store.data.targets[target_id].state is TargetState.REMOVED
+            ):
+                raise TargetUnavailableError(target_id)
+            return self._targets[target_id]
+
+    def _active(self, target_id: str | None) -> ExecutionTarget:
+        with self.store.lock:
+            records = self.store.data.targets
+            if target_id is None:
+                target_id = self._default
+            if target_id is None:
+                active = [
+                    k for k in self._targets if records[k].state is TargetState.ACTIVE
+                ]
+                if len(active) != 1:
+                    raise ValueError("select an active target")
+                target_id = active[0]
+            if (
+                target_id in records
+                and records[target_id].state is not TargetState.ACTIVE
+            ):
+                raise ValueError("inactive target")
+            return self.resolve(target_id)
+
+    def reconcile_all(self) -> list[TrackState]:
+        with self.store.lock:
+            keys = [
+                key
+                for key in self.store.data.tracks
+                if self.store.current(key)[2].state is not L.RELEASED
+            ]
+        states = []
+        for key in keys:
+            try:
+                states.append(self.reconcile_track(key))
+            except TargetUnavailableError:
+                continue
+        return states
 
     def register_inputs(
         self,
@@ -87,15 +241,25 @@ class LocalControlService(ControlService):
         code_ref: ObjectRef,
         dataset_refs: tuple[ObjectRef, ...] = (),
         initial_weights_ref: ObjectRef | None = None,
+        *,
+        target_id: str | None = None,
     ) -> None:
-        self._inputs[spec_sha256] = (code_ref, dataset_refs, initial_weights_ref)
+        target = self._active(target_id)
+        self._inputs[target.target_id, spec_sha256] = (
+            code_ref,
+            dataset_refs,
+            initial_weights_ref,
+        )
 
     def get_experiment_state(self, track_id: str) -> TrackState:
-        return self.store.state(track_id)
+        with self.store.lock:
+            self.resolve(self.store.current(track_id)[0].target_id)
+            return self.store.state(track_id)
 
-    def _refresh(self) -> None:
-        unit = self.provider.capabilities().billing_unit
-        snapshot = self.provider.get_billing()
+    def _refresh(self, target: ExecutionTarget | None = None) -> None:
+        target = target or self._active(None)
+        unit = target.provider.capabilities().billing_unit
+        snapshot = target.provider.get_billing() if unit is not B.NONE else None
         if unit is B.NONE:
             snapshot = BillingSnapshot(B.NONE, None, 0, time.time(), 0)
         if (
@@ -104,14 +268,20 @@ class LocalControlService(ControlService):
             or (unit is not B.NONE and snapshot.balance is None)
         ):
             raise BudgetExceededError("account balance unavailable")
-        self.ledger.update_account(snapshot)
+        self.ledger.for_scope(target.billing_scope).update_account(snapshot)
 
-    def _amount(self, policy: ExperimentPolicy, rate: float) -> float:
-        unit = self.provider.capabilities().billing_unit
+    def _amount(
+        self,
+        policy: ExperimentPolicy,
+        rate: float,
+        target: ExecutionTarget,
+        margin: float,
+    ) -> float:
+        unit = target.provider.capabilities().billing_unit
         if unit is B.NONE:
             return 0.0
         cap = policy.max_cu if unit is B.CU else policy.max_usd
-        required = rate * (policy.hard_deadline_s / 3600.0)
+        required = rate * ((policy.hard_deadline_s + margin) / 3600.0)
         if cap is None:
             return required
         if cap <= 0 or cap < required:
@@ -125,24 +295,32 @@ class LocalControlService(ControlService):
         *,
         target_id: str | None = None,
     ) -> TrackState:
-        del target_id
-        inputs = (
-            self.input_resolver(spec)
-            if self.input_resolver
-            else self._inputs[spec.compute_spec_sha256()]
-        )
-        with self.store.lock:
+        target = self._active(target_id)
+        binding = (target.target_id, spec.compute_spec_sha256())
+        inputs = self._inputs.get(binding)
+        if inputs is None:
+            if not self.input_resolver:
+                raise KeyError(binding)
+            inputs = self.input_resolver(spec)
+        key = uuid4().hex
+        with self.store.track_lock(key):
             return self._begin(
-                TrackRecord(uuid4().hex, spec, policy, uuid4().hex, *inputs)
+                TrackRecord(
+                    key, spec, policy, uuid4().hex, *inputs, target_id=target.target_id
+                )
             )
 
     def _begin(self, t: TrackRecord) -> TrackState:
         key = t.track_id
+        target = self._active(t.target_id)
+        with self.store.lock:
+            generation = self.store.data.generations.get(key, 0) + 1
         a = AttemptRecord(
             t.attempt_id,
-            self.store.data.generations.get(key, 0) + 1,
+            generation,
             uuid4().hex,
             t.resume_anchor,
+            target_id=t.target_id,
         )
         # Validate all scientific input bindings and wire size before admission.
         api.StartJobBody(
@@ -156,19 +334,26 @@ class LocalControlService(ControlService):
             a.resume_from,
         )
         for ref in (t.code_ref, *t.dataset_refs, t.initial_weights_ref):
-            if ref and self.storage.head(ref.object_id) != ref:
+            if ref and target.storage.head(ref.object_id) != ref:
                 raise StorageIntegrityError(ref.object_id)
-        caps = self.provider.capabilities()
+        caps = target.provider.capabilities()
         if not caps.supports_port_forward or (
             t.spec.hardware.requires_cgroup_v2_isolation
             and not caps.supports_cgroup_v2_isolation
         ):
             raise UnsupportedCapabilityError()
-        rate = self.provider.estimate_rate_per_hour(t.spec.hardware)
-        self._refresh()
-        self.ledger.reserve(
-            a.request_id, self._amount(t.policy, rate), rate, track=t, attempt=a
-        )
+        rate = target.provider.estimate_rate_per_hour(t.spec.hardware)
+        amount = self._amount(t.policy, rate, target, target.startup_margin_s)
+        with self.store.mutex("billing", target.billing_scope):
+            self._refresh(target)
+            self.ledger.for_scope(target.billing_scope).reserve(
+                a.request_id,
+                amount,
+                rate,
+                track=t,
+                attempt=a,
+                startup_margin_s=target.startup_margin_s,
+            )
         self.broker.emit(key, E.LEASE_STATE_CHANGED, L.ALLOCATING.value)
         self.broker.emit(key, E.ATTEMPT_STATE_CHANGED, A.PENDING.value)
         return self._launch(key)
@@ -197,6 +382,7 @@ class LocalControlService(ControlService):
 
     def _launch(self, key: str) -> TrackState:
         t, a, l = self.store.current(key)
+        target = self.resolve(t.target_id)
         before = self.store.state(key)
         if a.state is A.FROZEN_CONFLICT:
             raise GenerationConflictError("frozen attempt")
@@ -209,7 +395,7 @@ class LocalControlService(ControlService):
             l = replace(l, acquire_sent=True)
             self.store.save(lease=l)
             try:
-                desc = self.provider.acquire(l.request_id, t.spec.hardware)
+                desc = target.provider.acquire(l.request_id, t.spec.hardware)
                 if desc.request_id != l.request_id:
                     raise GenerationConflictError()
             except (
@@ -235,7 +421,8 @@ class LocalControlService(ControlService):
         if l.state is L.BOOTSTRAPPING:
             try:
                 assert l.descriptor
-                env = dict(self.bootstrap_config.env)
+                config = target.bootstrap_config or self.bootstrap_config
+                env = dict(config.env)
                 env.update(
                     ML_ORCH_LEASE_ID=fence.lease_id,
                     ML_ORCH_ATTEMPT_ID=a.attempt_id,
@@ -248,10 +435,10 @@ class LocalControlService(ControlService):
                     )
                 if l.descriptor.expires_at_s is not None:
                     env["ML_ORCH_LEASE_EXPIRES_AT_S"] = str(l.descriptor.expires_at_s)
-                self.provider.bootstrap(
-                    fence.lease_id, replace(self.bootstrap_config, env=env)
+                target.provider.bootstrap(fence.lease_id, replace(config, env=env))
+                health = self.broker.call(
+                    fence.lease_id, lambda c: c.healthz(), target_id=t.target_id
                 )
-                health = self.broker.call(fence.lease_id, lambda c: c.healthz())
                 self._check(health, t.spec.hardware)
             except Exception as exc:
                 self.store.save(
@@ -282,8 +469,18 @@ class LocalControlService(ControlService):
         )
         request = api.StartJobRequest("start-" + a.attempt_id, body)
         try:
-            receipt = self.broker.call(fence.lease_id, lambda c: c.start_job(request))
+            receipt = self.broker.call(
+                fence.lease_id, lambda c: c.start_job(request), target_id=t.target_id
+            )
             receipt.fence.require_current(fence)
+        except InvalidRequestError as exc:
+            self.store.save(
+                lease=l.transition(L.RELEASE_PENDING),
+                attempt=replace(a, state=A.FAILED, error_signature=str(exc)),
+            )
+            self.broker.changes(before)
+            self.reconciler.release(l.request_id)
+            raise
         except (OSError, MlOrchError, ValueError):
             if l.state is L.OCCUPIED:
                 self.store.save(
@@ -298,7 +495,7 @@ class LocalControlService(ControlService):
         self.store.save(
             attempt=replace(a, state=A.PREPARING, start_accepted=True), lease=l
         )
-        self.broker.last_seen[fence] = self.broker.clock()
+        self.broker.last_seen[t.target_id, fence] = self.broker.clock()
         self.broker.changes(before)
         return self.store.state(key)
 
@@ -306,7 +503,8 @@ class LocalControlService(ControlService):
         return self.reconciler.abandon_allocation(track_id)
 
     def reconcile_track(self, track_id: str) -> TrackState:
-        with self.store.lock:
+        with self.store.track_lock(track_id):
+            self.resolve(self.store.current(track_id)[0].target_id)
             _, a, l = self.store.current(track_id)
             if a.state is A.FROZEN_CONFLICT:
                 return self.reconciler.reconcile_track(track_id)
@@ -338,7 +536,8 @@ class LocalControlService(ControlService):
             )
 
     def poll_track(self, track_id: str, *, log_offset: int | None = 0) -> TrackState:
-        with self.store.lock:
+        with self.store.track_lock(track_id):
+            self.resolve(self.store.current(track_id)[0].target_id)
             t, a, l = self.store.current(track_id)
             if (
                 not a.start_accepted
@@ -364,7 +563,8 @@ class LocalControlService(ControlService):
             return self.store.state(track_id)
 
     def update_policy(self, track_id: str, policy: ExperimentPolicy) -> TrackState:
-        with self.store.lock:
+        with self.store.track_lock(track_id):
+            target = self.resolve(self.store.current(track_id)[0].target_id)
             t, a, l = self.store.current(track_id)
             before = self.store.state(track_id)
             if (
@@ -383,45 +583,80 @@ class LocalControlService(ControlService):
             )
             if a.pending_policy and a.pending_policy != request:
                 raise PolicyRevConflictError()
-            old = self._amount(t.policy, l.estimated_rate_per_hour)
-            amount = self._amount(policy, l.estimated_rate_per_hour)
+            old = (
+                a.previous_reservation
+                if a.previous_reservation is not None
+                else l.initial_reservation
+            )
+            amount = self._amount(
+                policy, l.estimated_rate_per_hour, target, l.startup_margin_s
+            )
+            ambiguous = a.pending_policy_ambiguous or a.pending_policy is not None
             if not a.pending_policy:
-                if amount > old:
-                    self._refresh()
-                    l = self.store.data.leases[a.request_id]
-                    if self.ledger.available < amount - old:
-                        self.broker.emit(
-                            track_id,
-                            E.BUDGET_WARNING,
-                            "policy increase exceeds available balance",
+                with self.store.mutex("billing", target.billing_scope):
+                    if amount > old:
+                        self._refresh(target)
+                    with self.store.lock:
+                        if (
+                            amount > old
+                            and self.ledger.for_scope(l.billing_scope).available
+                            < amount - old
+                        ):
+                            self.broker.emit(
+                                track_id,
+                                E.BUDGET_WARNING,
+                                "policy increase exceeds available balance",
+                            )
+                            raise BudgetExceededError()
+                        # A crash after sending is indistinguishable from a lost response.
+                        a = replace(
+                            a,
+                            pending_policy=request,
+                            pending_policy_ambiguous=True,
+                            previous_reservation=old,
+                            pending_reservation=amount,
                         )
-                        raise BudgetExceededError()
-                a = replace(a, pending_policy=request)
-                l = replace(l, initial_reservation=max(old, amount))
-                self.store.save(attempt=a, lease=l)
+                        l = replace(l, initial_reservation=max(old, amount))
+                        self.store.save(attempt=a, lease=l)
+
+            def mark_retry() -> None:
+                nonlocal ambiguous
+                ambiguous = True
+
+            cleared = a.clear_pending_policy()
             try:
                 reply = self.broker.call(
-                    fence.lease_id, lambda c: c.update_policy(request)
+                    fence.lease_id,
+                    lambda c: c.update_policy(request),
+                    target_id=t.target_id,
+                    on_retry=mark_retry,
                 )
-                reply.fence.require_current(fence)
-                if reply.policy_rev != policy.policy_rev:
-                    raise PolicyRevConflictError()
-            except MlOrchError:
-                self.store.save(
-                    attempt=replace(a, pending_policy=None),
-                    lease=replace(l, initial_reservation=old),
-                )
+            except (
+                PolicyFrozenError,
+                PolicyRevConflictError,
+                GenerationConflictError,
+                IdempotencyConflictError,
+                InvalidRequestError,
+            ):
+                if not ambiguous:
+                    self.store.save(
+                        attempt=cleared, lease=replace(l, initial_reservation=old)
+                    )
                 raise
+            reply.fence.require_current(fence)
+            if reply.policy_rev != policy.policy_rev:
+                raise PolicyRevConflictError()
             self.store.save(
                 track=replace(t, policy=policy),
-                attempt=replace(a, pending_policy=None),
+                attempt=cleared,
                 lease=replace(l, initial_reservation=amount),
             )
             self.broker.changes(before)
             return self.store.state(track_id)
 
     def stop_experiment(self, track_id: str) -> TrackState:
-        with self.store.lock:
+        with self.store.track_lock(track_id):
+            target = self.resolve(self.store.current(track_id)[0].target_id)
             _t, a, l = self.store.current(track_id)
             before = self.store.state(track_id)
             if AttemptStateMachine.is_terminal(a.state):
@@ -430,11 +665,15 @@ class LocalControlService(ControlService):
                 raise GenerationConflictError("job acceptance unresolved")
             fence = a.fence(l)
             request = a.stop or api.StopJobRequest(
-                "stop-" + a.attempt_id, api.StopJobBody(fence, self.drain_timeout_s)
+                "stop-" + a.attempt_id, api.StopJobBody(fence, target.drain_timeout_s)
             )
             a = replace(a, stop=request)
             self.store.save(attempt=a)
-            reply = self.broker.call(fence.lease_id, lambda c: c.stop_job(request))
+            reply = self.broker.call(
+                fence.lease_id,
+                lambda c: c.stop_job(request),
+                target_id=target.target_id,
+            )
             reply.fence.require_current(fence)
             if AttemptStateMachine.is_terminal(reply.state):
                 return self.reconciler.reconcile_track(track_id)
@@ -451,14 +690,25 @@ class LocalControlService(ControlService):
         allow_restart_from_scratch: bool = False,
         target_id: str | None = None,
     ) -> TrackState:
-        del target_id
-        with self.store.lock:
+        with self.store.track_lock(track_id):
+            target = self.resolve(self.store.current(track_id)[0].target_id)
             t, a, l = self.store.current(track_id)
             if a.state is A.FROZEN_CONFLICT or not AttemptStateMachine.is_terminal(
                 a.state
             ):
                 raise GenerationConflictError("active or frozen attempt")
-            if l.state is L.RELEASE_PENDING:
+            destination = self._active(t.target_id if target_id is None else target_id)
+            crossing = destination.target_id != t.target_id
+            if crossing and (
+                destination.storage_namespace_id != target.storage_namespace_id
+                or any(
+                    binding.storage.capabilities().visibility
+                    is StorageVisibility.NODE_LOCAL
+                    for binding in (target, destination)
+                )
+            ):
+                raise ValueError("incompatible storage namespace")
+            if l.state is L.RELEASE_PENDING and not crossing:
                 l = self.reconciler.release(l.request_id)
             if l.state is not L.RELEASED:
                 raise GenerationConflictError("release unconfirmed")
@@ -469,7 +719,24 @@ class LocalControlService(ControlService):
             if not t.resume_anchor and not allow_restart_from_scratch:
                 raise ValueError("no verified resume anchor")
             if t.resume_anchor:
-                verify(self.storage, t.resume_anchor)
+                if (
+                    destination.storage.head(t.resume_anchor.object_id)
+                    != t.resume_anchor
+                ):
+                    raise StorageIntegrityError(t.resume_anchor.object_id)
+                verify(destination.storage, t.resume_anchor)
+            if crossing:
+                for ref in (t.code_ref, *t.dataset_refs, t.initial_weights_ref):
+                    if ref:
+                        if destination.storage.head(ref.object_id) != ref:
+                            raise StorageIntegrityError(ref.object_id)
+                        verify(destination.storage, ref)
             return self._begin(
-                replace(t, attempt_id=uuid4().hex, latest_manifest_ref=None, result=())
+                replace(
+                    t,
+                    attempt_id=uuid4().hex,
+                    latest_manifest_ref=None,
+                    result=(),
+                    target_id=destination.target_id,
+                )
             )

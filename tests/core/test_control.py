@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from threading import Barrier, Thread
+from threading import Barrier, Event, Thread
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -27,6 +28,7 @@ from ml_orch.contracts.enums import (
     IsolationMode,
     ObjectPackaging,
     StorageVisibility,
+    TargetState,
     TrustLevel,
 )
 from ml_orch.contracts.enums import EventKind as E
@@ -44,6 +46,7 @@ from ml_orch.contracts.errors import (
     ProtocolVersionMismatchError,
     StorageIntegrityError,
     StorageRateLimitError,
+    TargetUnavailableError,
     UnsupportedCapabilityError,
 )
 from ml_orch.contracts.spec_policy import ExperimentPolicy, ExperimentSpec, TrackState
@@ -56,7 +59,8 @@ from ml_orch.contracts.storage import (
     StorageCapabilities,
 )
 from ml_orch.contracts.workload import WorkloadResult
-from ml_orch.core import LocalControlService
+from ml_orch.core import ExecutionTarget, LocalControlService
+from ml_orch.core.broker import InvalidRequestError
 from ml_orch.core.ledger import ControlStateStore
 from ml_orch.core.reconciler import verify
 from ml_orch.providers.compute import MockComputeProvider
@@ -281,6 +285,9 @@ def rig(tmp_path: Path) -> Iterator[Rig]:
             assert key
             raw = self.rfile.read(int(self.headers["Content-Length"]))
             if self.path == "/jobs":
+                if r.plain_status:
+                    self.send_error(r.plain_status)
+                    return
                 job = api.StartJobBody.from_json(raw)
                 assert raw == job.to_json() and job.code_ref == r.code
                 r.starts.append(job)
@@ -321,7 +328,7 @@ def test_five_primitives_and_replay(rig: Rig) -> None:
     assert s.get_experiment_state(key) == state
     assert state.attempt_state is A.PREPARING
     assert s.poll_track(key, log_offset=7).attempt_state is A.RUNNING
-    assert s.broker.logs[state.lease_id or ""].data == "ok"
+    assert s.broker.logs["default", state.lease_id or ""].data == "ok"
     assert s.update_policy(key, rig.policy).policy_rev == 1
     with pytest.raises(PolicyRevConflictError):
         s.update_policy(key, replace(rig.policy, policy_rev=3))
@@ -639,13 +646,17 @@ def test_success_requires_bound_result(rig: Rig, invalid: str) -> None:
     assert not rig.service.store.data.tracks[state.track_id].result
 
 
-def test_terminal_anchor_wins(rig: Rig) -> None:
+def test_foreign_terminal_anchor_ignored(rig: Rig) -> None:
     state = rig.start()
     rig.storage.publish(state, replace(rig.doc(M.CHECKPOINT), seq=1))
     rig.storage.publish(
-        state, replace(rig.doc(M.TERMINAL_FAILED), resume_anchor=rig.code)
+        state,
+        replace(
+            rig.doc(M.TERMINAL_FAILED),
+            resume_anchor=rig.storage.add("inputs/train.py", b"code"),
+        ),
     )
-    assert rig.service.reconcile_track(state.track_id).resume_anchor == rig.code
+    assert rig.service.reconcile_track(state.track_id).resume_anchor == rig.artifact
 
 
 def test_head_verification(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -717,6 +728,7 @@ def test_abandon_unattributed(rig: Rig) -> None:
 
 @pytest.mark.parametrize("unit", [BillingUnit.CU, BillingUnit.USD])
 def test_caps_and_deadline(rig: Rig, unit: BillingUnit) -> None:
+    rig.path = rig.path / unit.value
     rig.provider = MockComputeProvider(
         replace(rig.provider.capabilities(), billing_unit=unit),
         balance=10,
@@ -765,7 +777,7 @@ def test_policy_rejection_rolls_back(
         rig.service.update_policy(state.track_id, replace(rig.policy, max_cu=8))
     _, a, lease = rig.reload().store.current(state.track_id)
     assert not a.pending_policy and lease.initial_reservation == 6
-    assert lease.billed_since_reserve == 1 and rig.service.ledger.available == 4
+    assert lease.billed_since_reserve == 0 and rig.service.ledger.available == 3
 
 
 def test_refresh_replay(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -777,8 +789,8 @@ def test_refresh_replay(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
     service = rig.reload()
     service._refresh()
     assert service.ledger.account_balance == 8
-    assert service.ledger.available == 4
-    assert service.store.current(key)[2].reserved_remaining == 4
+    assert service.ledger.available == 2
+    assert service.store.current(key)[2].reserved_remaining == 6
 
 
 def test_bootstrap_proxy_and_stream(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -832,6 +844,9 @@ def test_observation_errors(
     if error is GenerationConflictError:
         with pytest.raises(GenerationConflictError):
             rig.service.poll_track(state.track_id)
+        assert (
+            rig.service.get_experiment_state(state.track_id).attempt_state is A.UNKNOWN
+        )
     else:
         assert rig.service.poll_track(state.track_id).attempt_state is A.UNKNOWN
 
@@ -889,3 +904,300 @@ def test_conflict_release_retries_without_launch(
     assert recovered.lease_state is L.RELEASED
     assert recovered.attempt_state is A.FROZEN_CONFLICT
     assert len(rig.starts) == 1
+
+
+def extra_target(rig: Rig, key: str, *, free: bool = False) -> ExecutionTarget:
+    caps = rig.provider.capabilities()
+    if free:
+        caps = replace(caps, billing_unit=BillingUnit.NONE)
+    provider = MockComputeProvider(
+        caps, balance=10, connect_url_factory=rig.provider.connect_url_factory
+    )
+    return ExecutionTarget(key, provider, rig.storage)
+
+
+def test_shared_scope_free_and_colliding_ids(rig: Rig) -> None:
+    a, b, c = (
+        extra_target(rig, "a"),
+        extra_target(rig, "b"),
+        extra_target(rig, "c", free=True),
+    )
+    s = LocalControlService(state_dir=rig.path / "multi", targets=[a, b, c])
+    digest = rig.spec.compute_spec_sha256()
+    for target in (a, b, c):
+        s.register_inputs(digest, rig.code, target_id=target.target_id)
+    with pytest.raises(ValueError):
+        s.submit_experiment(rig.spec, rig.policy)
+    policy = replace(rig.policy, max_cu=5)
+    states = [
+        s.submit_experiment(rig.spec, policy, target_id=k) for k in ("a", "b", "c")
+    ]
+    assert {state.lease_id for state in states} == {"lease-1"}
+    assert set(s.broker.clients) == {(k, "lease-1") for k in ("a", "b", "c")}
+    assert len(s.broker.last_seen) == 3
+    with pytest.raises(BudgetExceededError):
+        s.submit_experiment(rig.spec, policy, target_id="b")
+    assert s.ledger.for_scope(a.billing_scope).available == 0
+    assert s.ledger.for_scope(c.billing_scope).available == float("inf")
+    assert len(s.reconcile_all()) == 3
+    for state in states:
+        t, attempt, lease = s.store.current(state.track_id)
+        assert state.target_id == t.target_id == attempt.target_id == lease.target_id
+    with pytest.raises(ValueError):
+        s.add_target(replace(c, target_id="wrong", billing_scope=a.billing_scope))
+
+
+def test_drain_release_remove(rig: Rig) -> None:
+    s = rig.service
+    state = rig.start()
+    key = state.track_id
+    target = s.resolve("default")
+    assert s.drain_target("default").state is TargetState.DRAINING
+    with pytest.raises(ValueError):
+        rig.start()
+    with pytest.raises(GenerationConflictError):
+        s.remove_target("default")
+    assert s.poll_track(key, log_offset=None).attempt_state is A.RUNNING
+    assert s.stop_experiment(key).attempt_state is A.DRAINING
+    rig.storage.publish(state, rig.doc(M.TERMINAL_STOPPED))
+    assert s.reconcile_track(key).lease_state is L.RELEASE_PENDING
+    with pytest.raises(ValueError):
+        s.resume_experiment(key, allow_restart_from_scratch=True)
+    with pytest.raises(GenerationConflictError):
+        s.remove_target("default")
+    assert s.reconcile_track(key).lease_state is L.RELEASED
+    assert s.remove_target("default").state is TargetState.REMOVED
+    restarted = LocalControlService(state_dir=rig.path, targets=[])
+    assert restarted.list_targets()[0].state is TargetState.REMOVED
+    with pytest.raises(ValueError):
+        restarted.add_target(target)
+
+
+def test_missing_target_restart(rig: Rig) -> None:
+    key = rig.start().track_id
+    old = rig.service.store.current(key)
+    b = extra_target(rig, "free", free=True)
+    s = LocalControlService(state_dir=rig.path, targets=[b])
+    for op in (
+        s.get_experiment_state,
+        s.poll_track,
+        s.stop_experiment,
+        s.reconcile_track,
+        s.resume_experiment,
+    ):
+        with pytest.raises(TargetUnavailableError):
+            op(key)
+    s.register_inputs(rig.spec.compute_spec_sha256(), rig.code)
+    other = s.submit_experiment(rig.spec, rig.policy)
+    assert s.reconcile_all() == [other]
+    assert s.store.current(key) == old
+    assert s.ledger.for_scope(old[2].billing_scope).available == 4
+    with pytest.raises(ValueError):
+        s.add_target(
+            replace(rig.service.resolve("default"), storage_namespace_id="foreign")
+        )
+    s.add_target(rig.service.resolve("default"))
+    assert s.get_experiment_state(key).target_id == "default"
+
+
+def test_move_after_release(rig: Rig) -> None:
+    state = rig.start()
+    key = state.track_id
+    s = rig.service
+    destination = extra_target(rig, "next", free=True)
+    s.add_target(destination)
+    s.add_target(
+        replace(destination, target_id="foreign", storage_namespace_id="other")
+    )
+    s.add_target(replace(destination, target_id="missing", storage=MemoryStorage()))
+    rig.storage.publish(state, replace(rig.doc(M.CHECKPOINT), seq=1))
+    rig.storage.publish(
+        state, replace(rig.doc(M.TERMINAL_FAILED), resume_anchor=rig.artifact)
+    )
+    assert s.reconcile_track(key).resume_anchor == rig.artifact
+    with pytest.raises(GenerationConflictError):
+        s.resume_experiment(key, target_id="next")
+    assert s.reconcile_track(key).lease_state is L.RELEASED
+    before = s.store.data
+    with pytest.raises(ValueError):
+        s.resume_experiment(key, target_id="foreign")
+    with pytest.raises(StorageIntegrityError):
+        s.resume_experiment(key, target_id="missing")
+    assert s.store.data == before
+    moved = s.resume_experiment(key, target_id="next")
+    assert moved.target_id == "next" and moved.generation == 2
+    assert rig.starts[-1].resume_from == rig.artifact
+    assert s.store.current(key)[2].billing_scope == destination.billing_scope
+
+
+def test_unrelated_debit_does_not_unlock_unknown(rig: Rig) -> None:
+    rig.provider.drop_next_acquire_response = True
+    rig.policy = replace(rig.policy, max_cu=5)
+    state = rig.start()
+    assert state.lease_state is L.ALLOCATION_UNKNOWN
+    rig.provider.deduct_billing(5)
+    with pytest.raises(BudgetExceededError):
+        rig.start()
+    s = rig.reload()
+    scope = s.store.data.billing_scopes[s.ledger.billing_scope]
+    assert scope.unattributed_cu == 5 and scope.account_balance == 5
+    assert s.ledger.available == 0
+    assert s.store.current(state.track_id)[2].reserved_remaining == 5
+    assert len(rig.provider.acquire_calls) == 1
+
+
+def test_patch_lost_then_frozen(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    state = rig.start()
+    assert state.lease_id
+    s = rig.service
+
+    def lost(request: api.UpdatePolicyRequest) -> api.UpdatePolicyResponse:
+        rig.frozen = True
+        raise TimeoutError()
+
+    monkeypatch.setattr(s.broker.clients[state.lease_id], "update_policy", lost)
+    with pytest.raises(PolicyFrozenError):
+        s.update_policy(state.track_id, replace(rig.policy, max_cu=10))
+    s = rig.reload()
+    s.reconcile_track(state.track_id)
+    _, a, l = s.store.current(state.track_id)
+    assert a.pending_policy_ambiguous and a.pending_policy
+    assert l.reserved_remaining == 10 and s.ledger.available == 0
+    rig.storage.publish(state, rig.doc(M.TERMINAL_STOPPED))
+    assert s.reconcile_track(state.track_id).lease_state is L.RELEASE_PENDING
+    assert s.ledger.available == 0
+    assert s.reconcile_track(state.track_id).lease_state is L.RELEASED
+    assert s.ledger.available == 10
+
+
+def test_startup_margin(rig: Rig) -> None:
+    rig.service.add_target(replace(extra_target(rig, "paid"), startup_margin_s=3600))
+    with pytest.raises(BudgetExceededError):
+        rig.service.submit_experiment(
+            rig.spec, replace(rig.policy, max_cu=1), target_id="paid"
+        )
+    assert not rig.service.store.data.leases
+
+
+@pytest.mark.parametrize("status", [400, 422])
+def test_deterministic_start_failure(rig: Rig, status: int) -> None:
+    rig.plain_status = status
+    with pytest.raises(InvalidRequestError):
+        rig.start()
+    assert len(rig.provider.connect_calls) == 1
+    key = next(iter(rig.service.store.data.tracks))
+    assert rig.service.get_experiment_state(key).attempt_state is A.FAILED
+    assert rig.service.ledger.available == 10
+
+
+def test_blocked_acquire_does_not_block_other_target(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = rig.service
+    s.add_target(extra_target(rig, "other"))
+    entered, proceed = Event(), Event()
+    original = rig.provider.acquire
+
+    def slow(request_id: str, hw_req: HardwareRequirement) -> LeaseDescriptor:
+        entered.set()
+        assert proceed.wait(15)
+        return original(request_id, hw_req)
+
+    monkeypatch.setattr(rig.provider, "acquire", slow)
+
+    def other() -> None:
+        state = s.submit_experiment(
+            rig.spec, replace(rig.policy, max_cu=4), target_id="other"
+        )
+        assert s.get_experiment_state(state.track_id) == state
+        assert s.stop_experiment(state.track_id).attempt_state is A.DRAINING
+
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(rig.start)
+        try:
+            assert entered.wait(5)
+            pool.submit(other).result(timeout=5)
+        finally:
+            proceed.set()
+        assert first.result().lease_state is L.OCCUPIED
+
+
+def test_legacy_default_wal_restores_unconfirmed_reservations(rig: Rig) -> None:
+    state = rig.start()
+    store = rig.service.store
+    image = json.loads(store.path.read_bytes())
+    del image["targets"]
+    scope = next(iter(image.pop("billing_scopes").values()))
+    image.update(
+        billing=scope["billing"],
+        last_billing_observed_at_s=scope["billing"]["observed_at_s"],
+        last_account_balance=10,
+        safety_buffer=1,
+        unattributed_cu=0,
+    )
+    for records in ("tracks", "attempts", "leases"):
+        for record in image[records].values():
+            del record["target_id"]
+    lease = next(iter(image["leases"].values()))
+    del lease["billing_scope"]
+    lease["billed_since_reserve"] = 2
+    store.path.write_text(json.dumps(image))
+    s = rig.reload()
+    assert s.get_experiment_state(state.track_id) == state
+    assert s.ledger.available == 3
+    assert s.store.current(state.track_id)[2].reserved_remaining == 6
+    assert s.store.data.billing_scopes[s.ledger.billing_scope].unattributed_cu == 2
+
+
+def test_late_poll_cannot_overwrite_other_controller_policy(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = rig.start()
+    s = rig.service
+    assert state.lease_id
+
+    def race(query: api.StateQuery) -> api.RuntimeStateResponse:
+        rig.reload().update_policy(state.track_id, replace(rig.policy, max_cu=8))
+        return api.RuntimeStateResponse(rig.starts[-1].fence, A.RUNNING, 5, 4, 20, 0)
+
+    monkeypatch.setattr(s.broker.clients[state.lease_id], "get_state", race)
+    with pytest.raises(GenerationConflictError, match="stale"):
+        s.poll_track(state.track_id, log_offset=None)
+    assert s.get_experiment_state(state.track_id).policy_rev == 1
+    assert s.ledger.available == 2
+
+
+@pytest.mark.parametrize("revision", [0, 1])
+def test_fenced_frozen_policy_confirmation(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, revision: int
+) -> None:
+    state = rig.start()
+    s = rig.service
+    assert state.lease_id
+    client = s.broker.clients[state.lease_id]
+
+    def lost(request: api.UpdatePolicyRequest) -> api.UpdatePolicyResponse:
+        raise ValueError("malformed reply")
+
+    def observe(query: api.StateQuery) -> api.RuntimeStateResponse:
+        return api.RuntimeStateResponse(
+            rig.starts[-1].fence, A.DRAINING, 5, 4, 20, revision
+        )
+
+    monkeypatch.setattr(client, "update_policy", lost)
+    monkeypatch.setattr(client, "get_state", observe)
+    with pytest.raises(ValueError, match="malformed"):
+        s.update_policy(state.track_id, replace(rig.policy, max_cu=8))
+    assert s.ledger.available == 2
+    assert s.poll_track(state.track_id, log_offset=None).policy_rev == revision
+    assert not s.store.current(state.track_id)[1].pending_policy
+    assert s.ledger.available == (2 if revision else 4)
+
+
+def test_normalized_result_paths(rig: Rig) -> None:
+    state = rig.start()
+    doc = rig.doc()
+    report, model = doc.artifacts
+    normalized = rig.storage.add(report.uri, WorkloadResult({}, ("./model",)).to_json())
+    rig.storage.publish(state, replace(doc, artifacts=(normalized, model)))
+    assert rig.service.reconcile_track(state.track_id).attempt_state is A.SUCCEEDED

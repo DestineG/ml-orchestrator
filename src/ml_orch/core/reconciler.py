@@ -7,7 +7,6 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ml_orch.contracts.compute import ComputeProvider
 from ml_orch.contracts.enums import AttemptState as A
 from ml_orch.contracts.enums import EventKind
 from ml_orch.contracts.enums import LeaseState as L
@@ -26,6 +25,7 @@ from ml_orch.contracts.workload import WorkloadResult
 from .broker import HttpBroker
 from .ledger import ControlStateStore, LeaseRecord
 from .state_machines import AttemptStateMachine
+from .targets import TargetResolver
 
 
 def verify(storage: StorageBackend, ref: ObjectRef, *, read: bool = False) -> bytes:
@@ -72,6 +72,8 @@ def _verify_result(storage: StorageBackend, doc: ManifestDocument) -> None:
         raise StorageIntegrityError("missing result.json")
     report = WorkloadResult.from_json(verify(storage, result, read=True))
     for declared in report.artifacts:
+        while declared.startswith("./"):
+            declared = declared[2:]
         if declared != "result.json" and declared not in outputs:
             raise StorageIntegrityError("missing declared output")
     for ref in outputs.values():
@@ -81,23 +83,23 @@ def _verify_result(storage: StorageBackend, doc: ManifestDocument) -> None:
 class Reconciler:
     def __init__(
         self,
-        provider: ComputeProvider,
-        storage: StorageBackend,
+        resolver: TargetResolver,
         store: ControlStateStore,
         broker: HttpBroker | None = None,
     ) -> None:
-        self.provider = provider
-        self.storage = storage
+        self.resolver = resolver
         self.store = store
         self.broker = broker
 
     def reconcile_allocation(self, request_id: str) -> LeaseRecord:
-        with self.store.lock:
-            lease = self.store.data.leases[request_id]
+        with self.store.request_lock(request_id):
+            with self.store.lock:
+                lease = self.store.data.leases[request_id]
+            provider = self.resolver.resolve(lease.target_id).provider
             if lease.state is not L.ALLOCATION_UNKNOWN:
                 return lease
             try:
-                desc = self.provider.reconcile(request_id)
+                desc = provider.reconcile(request_id)
             except (MlOrchError, OSError):
                 return lease
             if desc:
@@ -105,7 +107,7 @@ class Reconciler:
                     return lease
                 lease = replace(lease.transition(L.BOOTSTRAPPING), descriptor=desc)
             else:
-                caps = self.provider.capabilities().allocation
+                caps = provider.capabilities().allocation
                 if not caps.supports_authoritative_absence:
                     return lease
                 if caps.supports_idempotent_allocate:
@@ -127,7 +129,8 @@ class Reconciler:
 
     def abandon_allocation(self, track_id: str) -> TrackState:
         """Operator accepts responsibility for any unidentified remote allocation."""
-        with self.store.lock:
+        with self.store.track_lock(track_id):
+            self.resolver.resolve(self.store.current(track_id)[0].target_id)
             before = self.store.state(track_id)
             _, a, lease = self.store.current(track_id)
             if lease.state is not L.ALLOCATION_UNKNOWN or lease.lease_id:
@@ -143,44 +146,53 @@ class Reconciler:
             return self.store.state(track_id)
 
     def release(self, request_id: str) -> LeaseRecord:
-        with self.store.lock:
-            lease = self.store.data.leases[request_id]
+        with self.store.request_lock(request_id):
+            with self.store.lock:
+                lease = self.store.data.leases[request_id]
+            provider = self.resolver.resolve(lease.target_id).provider
             key = lease.lease_id
             if lease.state is not L.RELEASE_PENDING or not key:
                 return lease
             try:
                 if self.broker:
-                    self.broker.disconnect(key)
+                    self.broker.disconnect(key, target_id=lease.target_id)
             except (OSError, MlOrchError, RuntimeError):
                 pass
             try:
-                self.provider.release(key)
+                provider.release(key)
             except (OSError, MlOrchError, RuntimeError):
                 pass  # The acknowledgement may have been lost.
             try:
-                state = self.provider.inspect(key).state
+                state = provider.inspect(key).state
             except (OSError, MlOrchError, RuntimeError):
                 state = P.UNKNOWN
             if (
                 state is P.UNKNOWN
-                and self.provider.capabilities().allocation.supports_authoritative_absence
+                and provider.capabilities().allocation.supports_authoritative_absence
             ):
                 try:
-                    if all(d.lease_id != key for d in self.provider.list()):
+                    if all(d.lease_id != key for d in provider.list()):
                         state = P.ABSENT
                 except (OSError, MlOrchError, RuntimeError):
                     pass
             if state is P.ABSENT:
                 lease = lease.transition(L.RELEASED)
-                self.store.save(lease=lease)
+                with self.store.lock:
+                    attempt = next(
+                        a
+                        for a in self.store.data.attempts.values()
+                        if a.request_id == request_id
+                    )
+                    self.store.save(lease=lease, attempt=attempt.clear_pending_policy())
             return lease
 
     def _manifests(self, track_id: str) -> list[tuple[ManifestDocument, ObjectRef]]:
         t, a, l = self.store.current(track_id)
+        storage = self.resolver.resolve(t.target_id).storage
         fence = a.fence(l)
         prefix = f"tracks/{track_id}/attempts/{a.attempt_id}/"
         docs = []
-        for item in self.storage.list(prefix).require_complete():
+        for item in storage.list(prefix).require_complete():
             if not item.uri.startswith(prefix):
                 continue
             name = item.uri.removeprefix(prefix)
@@ -188,7 +200,7 @@ class Reconciler:
                 continue
             if not name.startswith("manifest.") or not name.endswith(".json"):
                 continue
-            ref = self.storage.head(item.object_id)
+            ref = storage.head(item.object_id)
             if (
                 not ref
                 or ref.object_id != item.object_id
@@ -196,7 +208,7 @@ class Reconciler:
                 or (item.sha256 and item.sha256 != ref.sha256)
             ):
                 raise StorageIncompleteListError(item.object_id)
-            doc = ManifestDocument.from_json(verify(self.storage, ref, read=True))
+            doc = ManifestDocument.from_json(verify(storage, ref, read=True))
             if (
                 doc.track_id,
                 doc.attempt_id,
@@ -229,7 +241,7 @@ class Reconciler:
         self.release(lease.request_id)
 
     def check_conflict(self, track_id: str) -> bool:
-        with self.store.lock:
+        with self.store.track_lock(track_id):
             return self._check_conflict(track_id)
 
     def _check_conflict(self, track_id: str) -> bool:
@@ -256,7 +268,8 @@ class Reconciler:
     def reconcile_track(
         self, track_id: str, *, channel_reachable: bool = False
     ) -> TrackState:
-        with self.store.lock:
+        with self.store.track_lock(track_id):
+            self.resolver.resolve(self.store.current(track_id)[0].target_id)
             before = self.store.state(track_id)
             _t, a, l = self.store.current(track_id)
             if a.state is A.FROZEN_CONFLICT and l.state in (L.OCCUPIED, L.UNKNOWN):
@@ -280,7 +293,7 @@ class Reconciler:
             return self.store.state(track_id)
 
     def recheck_lost(self, key: str) -> None:
-        with self.store.lock:
+        with self.store.track_lock(key):
             before = self.store.state(key)
             if before.attempt_state is A.LOST:
                 self._adjudicate(key, False)
@@ -293,9 +306,11 @@ class Reconciler:
 
     def _adjudicate(self, key: str, reachable: bool) -> None:
         t, a, lease = self.store.current(key)
+        target_binding = self.resolver.resolve(t.target_id)
+        provider, storage = target_binding.provider, target_binding.storage
         fence = a.fence(lease)
         try:
-            absent = self.provider.inspect(fence.lease_id).state is P.ABSENT
+            absent = provider.inspect(fence.lease_id).state is P.ABSENT
         except (OSError, MlOrchError, RuntimeError):
             absent = False
         if a.state is A.LOST and not absent:
@@ -305,6 +320,7 @@ class Reconciler:
             terminals = [
                 pair for pair in docs if pair[0].manifest_kind is not M.CHECKPOINT
             ]
+            anchor = None
             if terminals:
                 doc, ref = terminals[0]
                 # Sequence and writing time may differ for equivalent re-publications.
@@ -315,12 +331,24 @@ class Reconciler:
                     self._freeze(key)
                     return
                 if doc.manifest_kind is M.TERMINAL_SUCCEEDED:
-                    _verify_result(self.storage, doc)
+                    _verify_result(storage, doc)
                 else:
                     for artifact in doc.artifacts:
-                        verify(self.storage, artifact)
-                if doc.resume_anchor:
-                    verify(self.storage, doc.resume_anchor)
+                        verify(storage, artifact)
+                anchor = doc.resume_anchor
+                if (
+                    anchor
+                    and anchor != a.resume_from
+                    and not any(
+                        checkpoint.manifest_kind is M.CHECKPOINT
+                        and checkpoint.seq < doc.seq
+                        and checkpoint.checkpoint_ref == anchor
+                        for checkpoint, _ in docs
+                    )
+                ):
+                    anchor = None
+                if anchor:
+                    verify(storage, anchor)
                 state = {
                     M.TERMINAL_SUCCEEDED: A.SUCCEEDED,
                     M.TERMINAL_STOPPED: A.STOPPED,
@@ -330,20 +358,23 @@ class Reconciler:
                     t,
                     latest_manifest_ref=ref,
                     result=doc.artifacts if state is A.SUCCEEDED else (),
-                    resume_anchor=doc.resume_anchor or t.resume_anchor,
+                    resume_anchor=anchor or t.resume_anchor,
                 )
                 a = replace(a, terminal=doc, error_signature=doc.error_signature)
             else:
                 if not absent and reachable:
                     return
                 state = A.LOST if absent else A.UNKNOWN
-            if state in (A.LOST, A.FAILED, A.UNKNOWN) and not (
-                terminals and terminals[0][0].resume_anchor
-            ):
+            if state in (A.LOST, A.FAILED, A.UNKNOWN) and not (terminals and anchor):
                 for checkpoint, manifest in docs:
-                    if checkpoint.checkpoint_ref and checkpoint.seq > a.checkpoint_seq:
+                    if (
+                        checkpoint.manifest_kind is M.CHECKPOINT
+                        and checkpoint.checkpoint_ref
+                        and checkpoint.seq > a.checkpoint_seq
+                        and (not terminals or checkpoint.seq < terminals[0][0].seq)
+                    ):
                         try:
-                            verify(self.storage, checkpoint.checkpoint_ref)
+                            verify(storage, checkpoint.checkpoint_ref)
                         except (FileNotFoundError, StorageIntegrityError):
                             continue  # Retention may have removed a checkpoint.
                         a = replace(a, checkpoint_seq=checkpoint.seq)
