@@ -1,0 +1,470 @@
+"""L0 path checks, immutable transfer and pass-by-path local RPC."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import socket
+import socketserver
+import stat
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import replace
+from pathlib import Path, PureWindowsPath
+from typing import Any, TypeVar
+from urllib.parse import unquote
+
+from ml_orch.contracts import Message, canonical_json
+from ml_orch.contracts.enums import ObjectPackaging
+from ml_orch.contracts.errors import (
+    ErrorResponse,
+    MlOrchError,
+    PathSecurityError,
+    StorageAuthExpiredError,
+    StorageConflictError,
+    StorageIntegrityError,
+)
+from ml_orch.contracts.runtime_api import MAX_HTTP_PAYLOAD_BYTES
+from ml_orch.contracts.storage import (
+    CommitManifestRequest,
+    CommitManifestResponse,
+    DownloadRequest,
+    DownloadResponse,
+    StorageBackend,
+    StorageProxyClient,
+    StorageProxyPolicy,
+    UploadRequest,
+    UploadResponse,
+)
+from ml_orch.contracts.workload import FileMutationFence, validate_checkpoint_path
+
+T = TypeVar("T")
+
+
+def _within(uri: str, prefix: str) -> bool:
+    decoded = unquote(uri)
+    if "\\" in decoded or any(p in (".", "..") for p in decoded.split("/")):
+        raise PathSecurityError("remote traversal")
+    root = prefix.rstrip("/")
+    return uri == root or uri.startswith(root + "/")
+
+
+def _tree(root: Path) -> dict[Path, FileMutationFence | None]:
+    files: dict[Path, FileMutationFence | None] = {}
+
+    def walk(folder: Path) -> None:
+        for child in sorted(folder.iterdir()):
+            if child.is_symlink():
+                raise PathSecurityError("archive symlink")
+            if child.is_dir():
+                files[child] = None
+                walk(child)
+            else:
+                files[child] = FileMutationFence.capture(child)
+
+    walk(root)
+    return files
+
+
+def _open(path: Path) -> int:
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise PathSecurityError("regular file required")
+    return os.open(
+        path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    )
+
+
+def _pack(root: Path, target: Path) -> Callable[[], None]:
+    validate_checkpoint_path(root)
+    files = _tree(root)
+
+    def verify() -> None:
+        if _tree(root) != files:
+            raise StorageIntegrityError("directory changed")
+
+    verify()
+    with tarfile.open(target, "w") as archive:
+        for member, fence in files.items():
+            info = tarfile.TarInfo(member.relative_to(root).as_posix())
+            if fence is None:
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                archive.addfile(info)
+            else:
+                info.size = fence.size
+                with os.fdopen(_open(member), "rb") as src:
+                    opened = FileMutationFence.capture_fd(src.fileno())
+                    if opened.inode != fence.inode:
+                        raise StorageIntegrityError("member replaced")
+                    fence.assert_unchanged(member)
+                    archive.addfile(info, src)
+                    opened.assert_unchanged_fd(src.fileno())
+    verify()
+    return verify
+
+
+def _extract(source: Path, dest: Path) -> None:
+    with tarfile.open(source) as archive:
+        for member in archive:
+            name = member.name
+            if (
+                not name
+                or "\\" in name
+                or ":" in name
+                or PureWindowsPath(name).anchor
+                or ".." in name.split("/")
+                or not (member.isdir() or member.isfile())
+            ):
+                raise PathSecurityError("unsafe archive member")
+            output = dest / name
+            if not output.resolve().is_relative_to(dest):
+                raise PathSecurityError()
+            if member.isdir():
+                output.mkdir(parents=True, exist_ok=True)
+            else:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                stream = archive.extractfile(member)
+                if stream is None:
+                    raise StorageIntegrityError()
+                with stream, output.open("xb") as writer:
+                    shutil.copyfileobj(stream, writer)
+
+
+def _hash(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as src:
+        while block := src.read(1048576):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+class StorageProxyCore:
+    def __init__(
+        self,
+        backend: StorageBackend,
+        policy: StorageProxyPolicy,
+        scratch: Path | None = None,
+        on_fatal_storage_error: Callable[[MlOrchError], None] | None = None,
+        failure_tolerance_s: float = 60,
+    ):
+        self.backend = backend
+        self.policy = policy
+        self.scratch = scratch
+        if scratch:
+            scratch.mkdir(parents=True, exist_ok=True)
+        self.roots = tuple(Path(p).resolve() for p in policy.local_path_allowlist)
+        self.on_fatal_storage_error = on_fatal_storage_error
+        self.failure_tolerance_s = failure_tolerance_s
+        self._failure_since: float | None = None
+        self._failure_lock = threading.Lock()
+
+    def _call(self, fn: Callable[[], T]) -> T:
+        try:
+            if self.backend.capabilities().backend_name != self.policy.backend_name:
+                raise PathSecurityError("backend mismatch")
+            result = fn()
+        except (MlOrchError, OSError) as exc:
+            if isinstance(exc, (PathSecurityError, StorageConflictError)):
+                raise
+            with self._failure_lock:
+                now = time.monotonic()
+                if self._failure_since is None:
+                    self._failure_since = now
+                overdue = now - self._failure_since >= self.failure_tolerance_s
+            if self.on_fatal_storage_error and (
+                overdue or isinstance(exc, StorageAuthExpiredError)
+            ):
+                self.on_fatal_storage_error(
+                    exc
+                    if isinstance(exc, MlOrchError)
+                    else StorageIntegrityError(str(exc))
+                )
+            raise
+        with self._failure_lock:
+            self._failure_since = None
+        return result
+
+    def pregenerate_id(self) -> str:
+        return self._call(self.backend.pregenerate_id)
+
+    def _local(self, name: str) -> Path:
+        path = Path(name)
+        try:
+            resolved = path.resolve(strict=False)
+        except (RuntimeError, OSError) as exc:
+            raise PathSecurityError("invalid local path") from exc
+        if path.is_symlink() or not any(resolved.is_relative_to(r) for r in self.roots):
+            raise PathSecurityError("local path denied")
+        return resolved
+
+    def upload(self, request: UploadRequest) -> UploadResponse:
+        if not _within(request.uri, self.policy.remote_write_prefix):
+            raise PathSecurityError("write denied")
+        return self._call(lambda: self._upload(request))
+
+    def _upload(self, r: UploadRequest) -> UploadResponse:
+        path = self._local(r.local_path)
+        with tempfile.TemporaryDirectory(dir=self.scratch) as folder:
+            if r.packaging == ObjectPackaging.TAR:
+                tmp = Path(folder) / "archive.tar"
+                verify = _pack(path, tmp)
+                return self._put(r, tmp, _hash(tmp), verify)
+            tmp = Path(folder) / "data"
+            with os.fdopen(_open(path), "rb") as src:
+                fd = src.fileno()
+                fence = FileMutationFence.capture_fd(fd)
+                # Windows lstat and fstat can disagree on ctime.
+                named = FileMutationFence.capture(path)
+                if named.inode != fence.inode:
+                    raise StorageIntegrityError("source replaced")
+
+                def check() -> None:
+                    fence.assert_unchanged_fd(fd)
+                    named.assert_unchanged(path)
+
+                digest = hashlib.sha256()
+                with tmp.open("wb") as out:
+                    while chunk := src.read(1048576):
+                        digest.update(chunk)
+                        out.write(chunk)
+                check()
+                return self._put(r, tmp, digest.hexdigest(), check)
+
+    def _put(
+        self, r: UploadRequest, tmp: Path, digest: str, check: Callable[[], None]
+    ) -> UploadResponse:
+        created = True
+        try:
+            ref = self.backend.put_file(str(tmp), r.uri, object_id=r.object_id)
+        except StorageConflictError:
+            if (
+                not r.object_id
+                or not (existing := self.backend.head(r.object_id))
+                or existing.sha256 != digest
+                or existing.uri != r.uri
+                or existing.packaging != r.packaging
+            ):
+                raise
+            created = False
+            ref = existing
+        try:
+            check()
+            if (
+                ref.sha256 != digest
+                or ref.size != tmp.stat().st_size
+                or ref.uri != r.uri
+            ):
+                raise StorageIntegrityError()
+        except Exception:
+            if created:
+                with suppress(OSError, MlOrchError):
+                    self.backend.delete(ref)
+            raise
+        return UploadResponse(replace(ref, packaging=r.packaging))
+
+    def download(self, request: DownloadRequest) -> DownloadResponse:
+        return self._call(lambda: self._download(request))
+
+    def _download(self, r: DownloadRequest) -> DownloadResponse:
+        ref = r.ref
+        dest = self._local(r.local_path)
+        if ref.backend != self.policy.backend_name or (
+            ref.object_id not in self.policy.allowed_read_object_ids
+            and not any(_within(ref.uri, p) for p in self.policy.remote_read_prefixes)
+        ):
+            raise PathSecurityError("read denied")
+        actual = self.backend.head(ref.object_id)
+        if actual is None or actual.uri != ref.uri:
+            raise PathSecurityError("unverified object identity")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dest.parent) as folder:
+            tmp = Path(folder) / "data"
+            self.backend.get_file(ref, str(tmp))
+            if _hash(tmp) != ref.sha256 or tmp.stat().st_size != ref.size:
+                raise StorageIntegrityError()
+            if ref.packaging == ObjectPackaging.TAR:
+                tree = Path(folder) / "tree"
+                tree.mkdir()
+                _extract(tmp, tree)
+                tmp = tree
+            os.replace(tmp, dest)
+        return DownloadResponse(r.local_path, ref.sha256)
+
+    def commit_manifest(self, request: CommitManifestRequest) -> CommitManifestResponse:
+        r = request
+        if (
+            not _within(r.prefix, self.policy.remote_write_prefix)
+            or r.doc.attempt_id != self.policy.active_attempt_id
+            or "/" in r.doc.attempt_id
+            or "\\" in r.doc.attempt_id
+        ):
+            raise PathSecurityError("manifest denied")
+
+        def commit() -> CommitManifestResponse:
+            digest = hashlib.sha256(r.doc.to_json()).hexdigest()
+            try:
+                ref = self.backend.commit_manifest(
+                    r.prefix,
+                    r.doc,
+                    expected_version=r.expected_version,
+                    object_id=r.object_id,
+                )
+            except StorageConflictError:
+                if (
+                    not r.object_id
+                    or not (existing := self.backend.head(r.object_id))
+                    or existing.sha256 != digest
+                    or not _within(existing.uri, r.prefix)
+                ):
+                    raise
+                ref = existing
+            if ref.sha256 != digest or not _within(ref.uri, r.prefix):
+                raise StorageIntegrityError("manifest mismatch")
+            return CommitManifestResponse(ref)
+
+        return self._call(commit)
+
+
+class InProcessStorageProxy:
+    def __init__(self, core: StorageProxyClient):
+        self.core = core
+
+    def pregenerate_id(self) -> str:
+        return self.core.pregenerate_id()
+
+    def upload(self, request: UploadRequest) -> UploadResponse:
+        return self.core.upload(request)
+
+    def download(self, request: DownloadRequest) -> DownloadResponse:
+        return self.core.download(request)
+
+    def commit_manifest(self, request: CommitManifestRequest) -> CommitManifestResponse:
+        return self.core.commit_manifest(request)
+
+
+def _receive(sock: socket.socket) -> dict[str, Any]:
+    def exact(n: int) -> bytes:
+        data = bytearray()
+        while len(data) < n:
+            chunk = sock.recv(n - len(data))
+            if not chunk:
+                raise ValueError("short frame")
+            data.extend(chunk)
+        return bytes(data)
+
+    n = int.from_bytes(exact(4), "big")
+    if n > MAX_HTTP_PAYLOAD_BYTES:
+        raise ValueError("frame too large")
+    payload = json.loads(exact(n).decode())
+    if not isinstance(payload, dict):
+        raise TypeError("invalid frame")
+    return payload
+
+
+def _send(sock: socket.socket, payload: dict[str, object]) -> None:
+    raw = canonical_json(payload)
+    if len(raw) > MAX_HTTP_PAYLOAD_BYTES:
+        raise ValueError("frame too large")
+    sock.sendall(len(raw).to_bytes(4, "big") + raw)
+
+
+class UnixSocketStorageProxyServer:
+    server: socketserver.BaseServer
+    thread: threading.Thread
+
+    def __init__(self, path: Path | str, core: StorageProxyClient):
+        self.path = Path(path)
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                self.request.settimeout(30)
+                try:
+                    req = _receive(self.request)
+                    op = req["op"]
+                    body = req["body"]
+                    result: object
+                    if op == "pregenerate_id":
+                        result = core.pregenerate_id()
+                    elif op == "upload":
+                        result = core.upload(UploadRequest.from_dict(body)).to_dict()
+                    elif op == "download":
+                        result = core.download(
+                            DownloadRequest.from_dict(body)
+                        ).to_dict()
+                    elif op == "commit_manifest":
+                        result = core.commit_manifest(
+                            CommitManifestRequest.from_dict(body)
+                        ).to_dict()
+                    else:
+                        raise ValueError("unknown operation")
+                    _send(self.request, {"result": result})
+                except MlOrchError as exc:
+                    _send(
+                        self.request, {"error": ErrorResponse.from_error(exc).to_dict()}
+                    )
+                except (
+                    OSError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    tarfile.TarError,
+                ) as exc:
+                    _send(self.request, {"failure": str(exc)[:1024]})
+
+        if sys.platform == "win32":
+            raise NotImplementedError("Unix sockets require POSIX")
+        server_type = socketserver.ThreadingUnixStreamServer
+        self.server = server_type(str(path), Handler)
+        self.thread = threading.Thread(target=self.serve_forever, daemon=True)
+
+    def serve_forever(self) -> None:
+        self.server.serve_forever(poll_interval=0.05)
+
+    def __enter__(self) -> UnixSocketStorageProxyServer:
+        self.thread.start()
+        return self
+
+    def shutdown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.path.unlink(missing_ok=True)
+
+    def __exit__(self, *args: object) -> None:
+        self.shutdown()
+
+
+class UnixSocketStorageProxyClient:
+    def __init__(self, path: Path | str):
+        self.path = str(path)
+
+    def _rpc(self, op: str, request: Message | None = None) -> Any:
+        if sys.platform == "win32":
+            raise NotImplementedError("Unix sockets require POSIX")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.connect(self.path)
+            _send(sock, {"op": op, "body": request.to_dict() if request else {}})
+            response = _receive(sock)
+        if "error" in response:
+            raise ErrorResponse.from_dict(response["error"]).to_error()
+        if "failure" in response:
+            raise OSError(response["failure"])
+        return response["result"]
+
+    def pregenerate_id(self) -> str:
+        return str(self._rpc("pregenerate_id"))
+
+    def upload(self, request: UploadRequest) -> UploadResponse:
+        return UploadResponse.from_dict(self._rpc("upload", request))
+
+    def download(self, request: DownloadRequest) -> DownloadResponse:
+        return DownloadResponse.from_dict(self._rpc("download", request))
+
+    def commit_manifest(self, request: CommitManifestRequest) -> CommitManifestResponse:
+        return CommitManifestResponse.from_dict(self._rpc("commit_manifest", request))
