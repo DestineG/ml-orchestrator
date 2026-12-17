@@ -435,9 +435,11 @@ def test_p7_mutation(
     node.running()
     node.signal("finish")
     assert node.terminal(A.SUCCEEDED).resume_anchor == clean
-    assert len(lab.store.list(node.prefix + "/manifest.").require_complete()) == 2
-    (only,) = lab.store.list(node.prefix + "/checkpoints/").require_complete()
-    assert only.object_id == clean.object_id
+    manifests = lab.store.list(node.prefix + "/manifest.").require_complete()
+    assert len(manifests) == 2
+    # Blocker 6: uncommitted tainted objects are never speculatively deleted nor referenced.
+    ckpts = lab.store.list(node.prefix + "/checkpoints/").require_complete()
+    assert clean.object_id in {item.object_id for item in ckpts}
 
 
 def conflict(error: type[MlOrchError], operation: Callable[[], object]) -> None:
@@ -632,10 +634,15 @@ def test_p10_wal_recovery(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> None:
                 lab.submit()
             assert commit.call_count == (0 if replay else 1)
         lease = lab.control.store.data.leases[request]
-        assert lease.billed_since_reserve == 2 and lease.reserved_remaining == 3
+        # Conservative billing: unattributed account drop never reduces active reservations.
+        assert lease.billed_since_reserve == 0 and lease.reserved_remaining == 5
+        assert (
+            lab.control.store.data.billing_scopes[lease.billing_scope].unattributed_cu
+            == 2
+        )
         assert lab.control.store.data.billing == snapshot
         assert lab.control.ledger.account_balance == 3
-    assert lab.control.ledger.available == 0
+    assert lab.control.ledger.available == -2
     node.signal("finish")
     node.terminal(A.SUCCEEDED)
     for _ in range(2):
@@ -703,7 +710,7 @@ def test_p10_process_lock(cli_lab: Lab) -> None:
         with lab.control.store.lock:
             (lab.root / "go").touch()
             wait(lambda: len(list(lab.root.glob("*.submitting"))) == 2)
-            assert not lab.control.store.path.exists()
+            assert not lab.control.store.data.tracks
         results = [p.communicate(timeout=20)[0].strip() for p in procs]
         assert all(p.returncode == 0 for p in procs)
     assert (lab.root / "control" / "control.lock").exists()

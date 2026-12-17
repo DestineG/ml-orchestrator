@@ -90,6 +90,10 @@ from .job_supervisor import acquire_lock, atomic_write, read_state
 TERMINAL = {State.SUCCEEDED, State.FAILED, State.STOPPED}
 
 
+class _ControlDiskFull(OSError):
+    pass
+
+
 class RingLogBuffer:
     def __init__(self, capacity: int = 1048576, stream_id: str | None = None):
         if capacity < 1:
@@ -383,6 +387,7 @@ class RuntimeService:
         except OSError as exc:
             if exc.errno == errno.ENOSPC and self.state not in TERMINAL:
                 self._emergency_stop()
+                raise _ControlDiskFull(exc.errno, str(exc)) from exc
             raise
         self.wal = updated
 
@@ -1252,9 +1257,7 @@ class RuntimeService:
                 self._run_step()
             except _Detached:
                 return
-            except OSError as exc:
-                if exc.errno != errno.ENOSPC:
-                    raise
+            except _ControlDiskFull:
                 self._emergency_stop()
             if self.state in TERMINAL or self.state == State.UNKNOWN:
                 return
@@ -1264,7 +1267,7 @@ class RuntimeService:
         try:
             self._step()
         except (OSError, MlOrchError, ValueError) as exc:
-            if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            if isinstance(exc, _ControlDiskFull):
                 raise
             with self._lock:
                 if self.state in TERMINAL:

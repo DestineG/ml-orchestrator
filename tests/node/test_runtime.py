@@ -176,6 +176,12 @@ def test_http(tmp_path: Path) -> None:
             and state.policy_rev == 1
             and state.telemetry.global_step == 7
         )
+        wait(
+            lambda: "started"
+            in LogsResponse.from_json(
+                http("GET", "/logs?" + query + "&offset=0&limit=65536", 200)
+            ).data
+        )
         log = LogsResponse.from_json(
             http("GET", "/logs?" + query + "&offset=0&limit=65536", 200)
         )
