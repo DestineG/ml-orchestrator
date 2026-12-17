@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -42,14 +43,17 @@ sys.path.pop(0)
 GPU = HardwareRequirement()
 CPU = HardwareRequirement(gpu_count=0)
 MODEL = "NVIDIA GeForce RTX 4090"
-FREE = f"0, {MODEL}, 24563, 24564\n"
-BOTH = FREE + f"1, {MODEL}, 24562, 24564\n"
-BUSY = FREE + f"1, {MODEL}, 8384, 24564\n"
+FREE = f"0, GPU-a, {MODEL}, 24563, 24564\n"
+BOTH = FREE + f"1, GPU-b, {MODEL}, 24562, 24564\n"
+BUSY = FREE + f"1, GPU-b, {MODEL}, 8384, 24564\n"
 
 
 class Remote:
     def __init__(self, root: Path):
-        self.root = root
+        self.root = root / "545server4"
+        self.apps = ""
+        self.states = "loaded\nactive\n"
+        self.launch_rc = 0
         self.host = LabHostConfig(
             "545server4",
             "172.27.87.34",
@@ -70,9 +74,11 @@ class Remote:
         self.mutex = threading.Lock()
 
     def provider(self, **changes: Any) -> LabSSHProvider:
+        unsafe = changes.pop("unsafe", False)
         return LabSSHProvider(
             replace(self.host, **changes),
             ssh_runner=self.run,
+            allow_unsafe_setsid_fallback=unsafe,
             tunnel_spawner=self.spawn,
             wait_for_bind=self.wait,
         )
@@ -85,6 +91,8 @@ class Remote:
         self.configs.append(cfg)
         assert "RemoteForward" not in cfg and "ClearAllForwardings" not in cfg
         assert "ExitOnForwardFailure yes" in cfg
+        assert "ServerAliveInterval 15" in cfg
+        assert "ServerAliveCountMax 3" in cfg
         assert 'IdentityFile "C:/Key Files/lab"' in cfg
         return cfg
 
@@ -111,12 +119,23 @@ class Remote:
         self.commands.append(args)
         rc = 0
         output: str | bytes = b""
-        if args[0] == "nvidia-smi":
+        if args == [
+            "nvidia-smi",
+            "--query-compute-apps=gpu_uuid",
+            "--format=csv,noheader",
+        ]:
+            output = self.apps
+        elif args[0] == "nvidia-smi":
             assert args[1:3] == [
-                "--query-gpu=index,name,memory.free,memory.total",
+                "--query-gpu=index,uuid,name,memory.free,memory.total",
                 "--format=csv,noheader,nounits",
             ]
             rc, output = self.nvml_rc, self.gpus
+        elif args[0] == "systemd-run":
+            rc = self.launch_rc
+        elif args[:3] == ["systemctl", "--user", "show"] and kwargs.get("text"):
+            assert args[4:] == ["-p", "LoadState,ActiveState", "--value"]
+            output = self.states
         elif args[:3] == ["systemctl", "--user", "stop"]:
             rc = self.stop_rc
         elif args[0] == "setsid" and sys.platform == "linux":
@@ -136,7 +155,14 @@ class Remote:
         assert timeout > 0
         if self.fail_direct and self.host.hostname in cfg:
             return subprocess.CompletedProcess(argv, 255, "")
+
+        def remote_path(value: str) -> Path:
+            if value == "/sys/fs/cgroup/cgroup.controllers":
+                return Path(__file__)
+            return Path(value)
+
         modules = {
+            "pathlib": SimpleNamespace(Path=remote_path),
             "shutil": SimpleNamespace(which=lambda name: self.systemd),
             "subprocess": SimpleNamespace(
                 run=self.command,
@@ -161,7 +187,7 @@ class Remote:
             # Windows lacks flock. Linux exercises the script's own mutex.
             with self.mutex if sys.platform == "win32" else threading.Lock():
                 exec(source, namespace)  # noqa: S102 - local provider source
-        except (RuntimeError, ValueError, subprocess.SubprocessError):
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             return subprocess.CompletedProcess(argv, 1, "")
         if self.lose_reply:
             self.lose_reply = False
@@ -208,7 +234,7 @@ def test_busy_gpu_and_scoped_release(lab: Remote) -> None:
     (gpu,) = provider.inspect(lease.lease_id).gpu_info
     assert gpu.device_id == "0" and gpu.model == MODEL and gpu.healthy
     assert gpu.free_memory_bytes == 24563 << 20
-    assert lab.commands[-1][-1] == "--id=0"
+    assert lab.commands[-2][-1] == "--id=0"
     cfg = NodeBootstrapConfig(
         ("python3", "a b", "$(touch BAD)"),
         {"X": "$HOME; '", "CUDA_VISIBLE_DEVICES": "1"},
@@ -234,6 +260,7 @@ def test_busy_gpu_and_scoped_release(lab: Remote) -> None:
         chdir.assert_called_once_with("/tmp/a b")
         assert os.environ["X"] == "$HOME; '"
         assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
+        assert os.environ["ML_ORCH_GPU_IDS"] == "0"
         assert os.environ["ML_ORCH_ISOLATION_MODE"] == "CGROUP_V2"
     assert not payload.exists()
     assert provider.release(lease.lease_id)
@@ -348,7 +375,7 @@ def test_stop_failure_retains_lock(lab: Remote) -> None:
 
 def test_no_silent_memory_limit_loss(lab: Remote) -> None:
     lab.systemd = False
-    provider = lab.provider(memory_max_bytes=2**30)
+    provider = lab.provider(unsafe=True, memory_max_bytes=2**30)
     lease = provider.acquire("cpu", CPU)
     with pytest.raises(HardwareIncompatibleError):
         provider.bootstrap(lease.lease_id, NodeBootstrapConfig(("true",)))
@@ -357,17 +384,51 @@ def test_no_silent_memory_limit_loss(lab: Remote) -> None:
 @pytest.mark.skipif(sys.platform != "linux", reason="real Linux process group")
 def test_detached_fallback(lab: Remote) -> None:
     lab.systemd = False
-    provider = lab.provider()
+    provider = lab.provider(unsafe=True)
     lease = provider.acquire("cpu", CPU)
+    path = next(lab.root.glob("*.json"))
+    path.with_suffix(".launch").write_text("stale")
+    ready = lab.root / "ready"
+    script = lab.root / "parent.py"
+    script.write_text("""
+import os, subprocess, sys
+child = subprocess.Popen(["sleep", "30"], start_new_session=True)
+with open(sys.argv[1], "w") as out:
+    print(child.pid, os.environ["ML_ORCH_ISOLATION_MODE"], file=out)
+child.wait()
+""")
     try:
-        provider.bootstrap(lease.lease_id, NodeBootstrapConfig(("sleep", "15")))
+        provider.bootstrap(
+            lease.lease_id,
+            NodeBootstrapConfig(
+                ("python3", str(script), str(ready)),
+                {"ML_ORCH_ISOLATION_MODE": "CGROUP_V2", "ML_ORCH_SLOT": "wrong"},
+            ),
+        )
         assert lab.commands[-1][:2] == ["setsid", "-f"]
         assert provider.list() == [lease]
-        pid = json.loads(next(lab.root.glob("*.json")).read_text())["pid"]
+        for _ in range(200):
+            if ready.exists() and ready.read_text().strip():
+                break
+            time.sleep(0.01)
+        child, mode = ready.read_text().split()
+        slot = json.loads(path.read_text())
+        assert slot["isolation_mode"] == mode == "SUBREAPER_PGID"
         if sys.platform == "linux":
-            assert os.getpgid(pid) == pid
+            assert os.getpgid(slot["pid"]) == slot["pid"]
+            assert os.getpgid(int(child)) == int(child)
     finally:
         provider.release(lease.lease_id)
+    for pid in (slot["pid"], child):
+        for _ in range(200):
+            try:
+                if Path(f"/proc/{pid}/stat").read_text().split()[2] == "Z":
+                    break
+            except FileNotFoundError:
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail(f"process {pid} survived release")
     assert provider.list() == []
 
 
@@ -377,3 +438,174 @@ def test_detached_fallback(lab: Remote) -> None:
 def test_reject_config_injection(lab: Remote, field: str) -> None:
     with pytest.raises(ValueError):
         lab.provider(**{field: "lab\nRemoteForward 7890 localhost:7897"})
+
+
+def test_connect_and_inspect_failure_modes(lab: Remote) -> None:
+    provider = lab.provider()
+    assert provider.inspect("missing").state is ProviderInstanceState.ABSENT
+    with pytest.raises(ConnectionError, match="lease absent"):
+        provider.connect("missing", 8080)
+    key = provider.acquire("cpu", CPU).lease_id
+    with (
+        patch.object(provider, "_wait", side_effect=ConnectionError),
+        pytest.raises(ConnectionError, match="SSH tunnel failed"),
+    ):
+        provider.connect(key, 8080)
+    lab.tunnels[-1].terminate.assert_called_once()
+    lab.fail_direct = True
+    assert provider.inspect(key).state is ProviderInstanceState.UNKNOWN
+    with pytest.raises(ConnectionError, match="SSH unavailable"):
+        provider.connect(key, 8080)
+
+
+def test_compute_apps_and_vram_ratio(lab: Remote) -> None:
+    lab.apps = "GPU-a\n"
+    lab.gpus = FREE + f"1, GPU-b, {MODEL}, 20000, 24564\n"
+    with pytest.raises(HardwareIncompatibleError):
+        lab.provider().acquire("busy", GPU)
+    provider = lab.provider(free_vram_min_ratio=0.8)
+    lease = provider.acquire("ok", GPU)
+    assert lease.gpu_ids == ("1",)
+    lab.apps += "GPU-b\n"
+    assert provider.inspect(lease.lease_id).state is ProviderInstanceState.RUNNING
+
+
+def test_systemd_required_by_default(lab: Remote) -> None:
+    lab.systemd = False
+    provider = lab.provider()
+    key = provider.acquire("cpu", CPU).lease_id
+    with pytest.raises(
+        HardwareIncompatibleError, match="systemd --user cgroup isolation unavailable"
+    ):
+        provider.bootstrap(key, NodeBootstrapConfig(("true",)))
+    assert not list(lab.root.glob("*.launch"))
+    assert not lab.commands
+
+
+def test_reused_pid_is_not_signalled(lab: Remote) -> None:
+    provider = lab.provider(unsafe=True)
+    key = provider.acquire("cpu", CPU).lease_id
+    path = next(lab.root.glob("*.json"))
+    path.write_text(json.dumps(dict(json.loads(path.read_text()), pid=123)))
+    with (
+        patch.object(Path, "glob", return_value=[Path("/proc/123"), Path("/proc/456")]),
+        patch.object(
+            Path, "read_bytes", side_effect=[PermissionError, b"ML_ORCH_SLOT=other\0"]
+        ),
+        patch("os.killpg", create=True) as group,
+        patch("os.kill") as kill,
+    ):
+        assert provider.release(key)
+        group.assert_not_called()
+        kill.assert_not_called()
+    assert not path.exists()
+
+
+def test_permission_errors_do_not_stop_marker_scan(lab: Remote) -> None:
+    provider = lab.provider(unsafe=True)
+    key = provider.acquire("cpu", CPU).lease_id
+    path = next(lab.root.glob("*.json"))
+    path.write_text(json.dumps(dict(json.loads(path.read_text()), pid=123)))
+    with (
+        patch.object(
+            Path, "glob", return_value=[Path(f"/proc/{i}") for i in range(123, 126)]
+        ),
+        patch.object(Path, "read_bytes", return_value=f"ML_ORCH_SLOT={key}\0".encode()),
+        patch("signal.SIGKILL", 9, create=True),
+        patch("os.getpgid", create=True, side_effect=[PermissionError, 124, 125]),
+        patch("os.killpg", create=True, side_effect=[PermissionError, None]) as group,
+        patch("os.kill", side_effect=[PermissionError, None, None]) as kill,
+    ):
+        assert provider.release(key)
+        assert [call.args[0] for call in group.call_args_list] == [124, 125]
+        assert [call.args[0] for call in kill.call_args_list] == [123, 124, 125]
+    assert not path.exists()
+
+
+def test_atomic_save_failure(lab: Remote) -> None:
+    provider = lab.provider()
+    with (
+        patch("os.fsync", side_effect=OSError("disk full")),
+        pytest.raises(AllocationAmbiguousError),
+    ):
+        provider.acquire("retry", CPU)
+    assert list(lab.root.iterdir()) == [lab.root / ".mutex"]
+    with patch("os.replace", wraps=os.replace) as swap:
+        lease = provider.acquire("retry", CPU)
+        swap.assert_called_once()
+    assert provider.list() == [lease]
+
+
+@pytest.mark.parametrize("field", ["machine_id", "host"])
+def test_host_namespaces_and_binding(lab: Remote, field: str) -> None:
+    a, b = lab.provider(), lab.provider(name="second")
+    first, second = a.acquire("same", GPU), b.acquire("same", GPU)
+    assert first.gpu_ids == second.gpu_ids
+    assert a.list() == [first] and b.list() == [second]
+    assert (lab.root.parent / "second" / ".mutex").is_file()
+    if sys.platform == "linux":
+        assert lab.root.stat().st_mode & 0o777 == 0o700
+    path = next(lab.root.glob("*.json"))
+    slot = json.loads(path.read_text())
+    assert slot["machine_id"]
+    slot[field] = "foreign"
+    path.write_text(json.dumps(slot))
+    with pytest.raises(AllocationAmbiguousError):
+        a.list()
+    assert a.inspect(first.lease_id).state is ProviderInstanceState.UNKNOWN
+    with pytest.raises(TargetUnavailableError):
+        a.release(first.lease_id)
+    assert path.exists() and b.release(second.lease_id)
+
+
+@pytest.mark.parametrize(
+    "states",
+    [
+        "active\nloaded",
+        "loaded\nactivating",
+        "not-found\ninactive",
+        "loaded\ninactive",
+        "loaded\nfailed",
+    ],
+)
+@pytest.mark.parametrize("operation", ["inspect", "bootstrap", "release"])
+def test_pending_recovery(lab: Remote, states: str, operation: str) -> None:
+    provider = lab.provider()
+    key = provider.acquire("pending", CPU).lease_id
+    cfg = NodeBootstrapConfig(("true",))
+    lab.launch_rc = 1
+    with pytest.raises(TargetUnavailableError):
+        provider.bootstrap(key, cfg)
+    path = next(lab.root.glob("*.json"))
+    assert json.loads(path.read_text())["pending"]
+    lab.states = states
+    lab.launch_rc = 0
+    lab.commands.clear()
+    running = bool({"active", "activating"}.intersection(states.splitlines()))
+    if operation == "release":
+        assert provider.release(key)
+        assert not path.exists() and not path.with_suffix(".launch").exists()
+        assert any(cmd[2] == "stop" for cmd in lab.commands) == running
+        return
+    if operation == "inspect":
+        assert provider.inspect(key).state is ProviderInstanceState.RUNNING
+        slot = json.loads(path.read_text())
+        assert not slot.get("pending") and bool(slot["unit_name"]) == running
+    provider.bootstrap(key, cfg)
+    assert not json.loads(path.read_text()).get("pending")
+    assert sum(cmd[0] == "systemd-run" for cmd in lab.commands) == int(not running)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("identity_file", "%h"),
+        ("identity_file", "key\x7f"),
+        ("slot_dir", ""),
+        ("slot_dir", "  "),
+        ("name", ".."),
+    ],
+)
+def test_invalid_paths(lab: Remote, field: str, value: str) -> None:
+    with pytest.raises(ValueError):
+        lab.provider(**{field: value})

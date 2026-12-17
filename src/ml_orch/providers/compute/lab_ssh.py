@@ -56,11 +56,13 @@ class LabHostConfig:
         for value in (self.name, self.user, self.hostname, self.fallback_hostname):
             if value is not None and not re.fullmatch(r"[a-zA-Z0-9_.:-]+", value):
                 raise ValueError("invalid SSH target")
+        if self.name in (".", "..") or not self.slot_dir.strip():
+            raise ValueError("invalid slot directory")
         for port in (self.port, self.fallback_port):
             if port is not None and (type(port) is not int or not 1 <= port <= 65535):
                 raise ValueError("invalid SSH port")
         if self.identity_file is not None and re.search(
-            r'["\x00-\x1f]', self.identity_file
+            r'["%\x00-\x1f\x7f]', self.identity_file
         ):
             raise ValueError("invalid identity path")
         if not 0 < self.free_vram_min_ratio <= 1:
@@ -95,34 +97,50 @@ _CAPS = ComputeCapabilities(
 # Send source on stdin. Only the constant "python3 -" crosses the SSH shell.
 # One exclusive file reserves the entire GPU set, so partial leases cannot occur.
 _REMOTE = r'''
-import base64, csv, fcntl, json, os, signal, shutil, subprocess, tempfile, time, uuid
+import base64, csv, fcntl, json, os, signal, shutil, socket, subprocess, tempfile, time, uuid
 from pathlib import Path
 
-root = Path(os.path.expandvars(q["dir"])).expanduser().resolve()
-root.mkdir(mode=0o700, parents=True, exist_ok=True)
 host = q["host"]
+root = Path(os.path.expandvars(q["dir"])).expanduser().resolve() / host
+root.mkdir(mode=0o700, parents=True, exist_ok=True)
+os.chmod(root, 0o700)
+try:
+    machine_id = Path("/etc/machine-id").read_text().strip()
+except OSError:
+    machine_id = ""
+machine_id = machine_id or socket.gethostname()
 
 def probe(ids=()):
-    cmd = ["nvidia-smi", "--query-gpu=index,name,memory.free,memory.total",
+    cmd = ["nvidia-smi", "--query-gpu=index,uuid,name,memory.free,memory.total",
            "--format=csv,noheader,nounits"]
     if ids:
         cmd.append("--id=" + ",".join(ids))
     try:
         rows = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=True)
+        apps = subprocess.run(["nvidia-smi", "--query-compute-apps=gpu_uuid",
+                               "--format=csv,noheader"], capture_output=True,
+                              text=True, timeout=10, check=True)
+        busy = {line.strip() for line in apps.stdout.splitlines()}
         devices = {}
-        for index, model, free, total in csv.reader(rows.stdout.splitlines(), skipinitialspace=True):
+        for index, gpu_uuid, model, free, total in csv.reader(rows.stdout.splitlines(), skipinitialspace=True):
             free, total = int(free) << 20, int(total) << 20
-            if not index.isdigit() or not model or not 0 <= free <= total or not total:
+            if not index.isdigit() or not gpu_uuid or not model or not 0 <= free <= total or not total:
                 return {}
-            devices[index] = (model, free, total)
+            devices[index] = (model, free, total, gpu_uuid in busy)
         return devices
     except (OSError, ValueError, csv.Error, subprocess.SubprocessError):
         return {}
 
 def save(path, slot):
-    with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as out:
-        json.dump(slot, out)
-    os.replace(out.name, path)
+    out = tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False)
+    try:
+        with out:
+            json.dump(slot, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(out.name, path)
+    finally:
+        Path(out.name).unlink(missing_ok=True)
 
 def allocate(slots):
     hw = q["hw"]
@@ -141,21 +159,21 @@ def allocate(slots):
         if not devices:
             return {"hardware": "nvidia-smi unhealthy"}
         taken = {i for slot in slots for i in slot["gpu_ids"]}
-        for i, (model, free, total) in devices.items():
-            if i in taken or (q["allowed"] is not None and i not in q["allowed"]):
+        # Only allocation excludes busy devices: a lease may run its own CUDA jobs.
+        for i, (model, free, total, busy) in devices.items():
+            if busy or i in taken or (q["allowed"] is not None and i not in q["allowed"]):
                 continue
             if (hw["gpu_model"] or "").casefold() not in model.casefold():
                 continue
-            if free >= max(hw["min_gpu_memory_bytes"], total * q["ratio"]) and total-free <= 1 << 30:
+            if free >= max(hw["min_gpu_memory_bytes"], total * q["ratio"]):
                 ids.append(i)
         if len(ids) < hw["gpu_count"]:
             return {"hardware": "insufficient available GPUs"}
     key = uuid.uuid4().hex
     slot = dict(lease_id=host + ":" + key, request_id=q["request"],
-                gpu_ids=ids[:hw["gpu_count"]], unit_name=None, host=host,
+                gpu_ids=ids[:hw["gpu_count"]], unit_name=None, host=host, machine_id=machine_id,
                 created_at_s=time.time(), isolation_required=hw["requires_cgroup_v2_isolation"])
-    with (root / (key + ".json")).open("x") as out:
-        json.dump(slot, out)
+    save(root / (key + ".json"), slot)
     return slot
 
 # Keep environment secrets out of process listings and systemd unit metadata.
@@ -172,24 +190,49 @@ os.environ.update(cfg["env"])
 os.execvp(cfg["command"][0], cfg["command"])
 """
 
-def bootstrap(path, slot, lock):
-    if slot.get("pending"):
+def recover_pending(path, slot):
+    unit = slot["unit_name"]
+    if unit != "ml-orch-" + path.stem + ".service":
+        raise ValueError("invalid pending unit")
+    result = subprocess.run(["systemctl", "--user", "show", unit,
+                             "-p", "LoadState,ActiveState", "--value"],
+                            capture_output=True, text=True, timeout=5)
+    # systemctl may print properties in either order.
+    states = set(result.stdout.splitlines())
+    if "not-found" in states or states.intersection({"inactive", "failed"}):
+        slot["unit_name"] = None
+    elif not ("loaded" in states and states.intersection({"active", "activating"})):
         raise RuntimeError("previous launch outcome unknown")
+    slot.pop("pending")
+    save(path, slot)
+
+def bootstrap(path, slot, lock):
     if slot["unit_name"] or slot.get("pid"):
         return True
     cfg = q["config"]
     cfg["env"].pop("ML_ORCH_SLOT", None)
-    cfg["env"].update(CUDA_VISIBLE_DEVICES=",".join(slot["gpu_ids"]),
-                      ML_ORCH_ISOLATION_MODE="CGROUP_V2")
+    ids = ",".join(slot["gpu_ids"])
+    cfg["env"].update(CUDA_VISIBLE_DEVICES=ids, ML_ORCH_GPU_IDS=ids)
     unit = "ml-orch-" + path.stem + ".service"
     opts = ["systemd-run", "--user", "--unit=" + unit, "--collect", "--property=Type=exec"]
     if q["memory"]:
         opts.append("--property=MemoryMax=" + str(q["memory"]))
-    systemd = shutil.which("systemd-run") and shutil.which("systemctl") and subprocess.run(
-        ["systemctl", "--user", "show-environment"], capture_output=True, timeout=5).returncode == 0
-    if not systemd and (slot["isolation_required"] or q["memory"]):
-        return {"hardware": "required cgroup isolation unavailable"}
+    try:
+        systemd = (Path("/sys/fs/cgroup/cgroup.controllers").is_file()
+                   and shutil.which("systemd-run") and shutil.which("systemctl")
+                   and subprocess.run(["systemctl", "--user", "show-environment"],
+                                      capture_output=True, timeout=5).returncode == 0)
+    except (OSError, subprocess.SubprocessError):
+        systemd = False
+    if systemd:
+        slot["isolation_mode"] = "CGROUP_V2"
+    elif not q["allow_unsafe_setsid_fallback"] or slot["isolation_required"] or q["memory"]:
+        return {"hardware": "systemd --user cgroup isolation unavailable"}
+    else:
+        slot["isolation_mode"] = "SUBREAPER_PGID"
+    cfg["env"]["ML_ORCH_ISOLATION_MODE"] = slot["isolation_mode"]
     config_path = path.with_suffix(".launch")
+    config_path.unlink(missing_ok=True)
     with os.fdopen(os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
         json.dump(cfg, out)
     payload = base64.b64encode(os.fsencode(config_path)).decode()
@@ -211,8 +254,11 @@ os.set_inheritable(int(fd), False)
 with open(path) as src:
     slot = json.load(src)
 slot["pid"] = os.getpid()
+slot["isolation_mode"] = "SUBREAPER_PGID"
 with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(path), delete=False) as out:
     json.dump(slot, out)
+    out.flush()
+    os.fsync(out.fileno())
 os.replace(out.name, path)
 """
     subprocess.run(["setsid", "-f", "python3", "-c", detached + launcher, payload,
@@ -235,30 +281,24 @@ def stop(path, slot):
             if state.stdout.strip() != b"not-found":
                 raise RuntimeError("unit stop failed")
     elif slot.get("pid"):
-        pid = slot["pid"]
-        if type(pid) is not int or pid <= 1:
-            raise ValueError("invalid process group")
         marker = ("ML_ORCH_SLOT=" + slot["lease_id"]).encode()
-        # A leader can exit before its children. Verify a live group member
-        # still carries the lease token before signalling a possibly reused ID.
+        # Supervisors and workers may start new sessions after the leader exits.
+        gone = (ProcessLookupError, FileNotFoundError, PermissionError)
         for proc in Path("/proc").glob("[0-9]*"):
+            pid = int(proc.name)
             try:
-                member = int(proc.name)
-                if os.getpgid(member) == pid and os.getsid(member) == pid:
-                    if marker in (proc / "environ").read_bytes().split(b"\0"):
-                        os.killpg(pid, signal.SIGKILL)
-                        break
-            except ProcessLookupError:
+                if marker not in (proc / "environ").read_bytes().split(b"\0"):
+                    continue
+            except gone:
                 continue
-            except FileNotFoundError:
-                continue
-        else:
             try:
-                os.killpg(pid, 0)
-            except ProcessLookupError:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+            except gone:
                 pass
-            else:
-                raise RuntimeError("cannot verify process group ownership")
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except gone:
+                pass
     path.with_suffix(".launch").unlink(missing_ok=True)
     path.unlink()
     return True
@@ -270,8 +310,8 @@ def main(lock):
         if path.suffix != ".json":
             continue
         slot = json.loads(path.read_text())
-        if slot["host"] != host:
-            continue
+        if slot.get("host") != host or slot.get("machine_id") != machine_id:
+            raise ValueError("reservation host or machine mismatch")
         if uuid.UUID(hex=path.stem).hex != path.stem or slot["lease_id"] != host + ":" + path.stem:
             raise ValueError("invalid reservation")
         slots[path] = slot
@@ -283,6 +323,8 @@ def main(lock):
     for path, slot in slots.items():
         if slot["lease_id"] != q["lease"]:
             continue
+        if slot.get("pending") and op in ("bootstrap", "inspect", "release"):
+            recover_pending(path, slot)
         if op == "bootstrap":
             return bootstrap(path, slot, lock)
         if op == "release":
@@ -354,6 +396,7 @@ class LabSSHProvider:
         self,
         host: LabHostConfig,
         *,
+        allow_unsafe_setsid_fallback: bool = False,
         ssh_runner: Callable[
             [list[str], str, int], subprocess.CompletedProcess[str]
         ] = _run,
@@ -361,6 +404,7 @@ class LabSSHProvider:
         wait_for_bind: Callable[[subprocess.Popen[bytes], int], None] = _wait_for_bind,
     ) -> None:
         self.host = host
+        self._allow_unsafe_setsid_fallback = allow_unsafe_setsid_fallback
         self.account_id = f"{host.user}@{host.hostname}:{host.port}"
         self._run = ssh_runner
         self._spawn = tunnel_spawner
@@ -386,6 +430,8 @@ class LabSSHProvider:
             "ExitOnForwardFailure yes",
             "BatchMode yes",
             "ConnectTimeout 8",
+            "ServerAliveInterval 15",
+            "ServerAliveCountMax 3",
         ]
         if self.host.identity_file:
             identity = self.host.identity_file.replace("\\", "/")
@@ -403,6 +449,7 @@ class LabSSHProvider:
             allowed=self.host.allowed_gpu_ids,
             ratio=self.host.free_vram_min_ratio,
             memory=self.host.memory_max_bytes,
+            allow_unsafe_setsid_fallback=self._allow_unsafe_setsid_fallback,
             **kwargs,
         )
         data = base64.b64encode(json.dumps(q).encode()).decode()
@@ -449,6 +496,8 @@ class LabSSHProvider:
     def inspect(self, lease_id: str) -> LeaseInspection:
         try:
             devices = self._rpc("inspect", lease=lease_id)
+        except TargetUnavailableError:
+            return LeaseInspection(lease_id, ProviderInstanceState.UNKNOWN, time.time())
         except HardwareIncompatibleError as exc:
             return LeaseInspection(
                 lease_id,
@@ -492,8 +541,11 @@ class LabSSHProvider:
             tunnels[:] = [p for p in tunnels if p.poll() is None]
             if len(tunnels) >= _LIMIT:
                 raise RuntimeError("429: lease tunnel limit reached")
-            if not self._rpc("exists", lease=lease_id):
-                raise TargetUnavailableError("lease absent")
+            try:
+                if not self._rpc("exists", lease=lease_id):
+                    raise ConnectionError("lease absent")
+            except TargetUnavailableError as exc:
+                raise ConnectionError(str(exc)) from exc
             for target in self._targets():
                 with socket.socket() as sock:
                     sock.bind(("127.0.0.1", 0))
@@ -512,7 +564,7 @@ class LabSSHProvider:
                     # OpenSSH has read its config by the time it starts listening.
                     tunnels.append(proc)
                     return f"http://127.0.0.1:{port}"
-            raise TargetUnavailableError("SSH tunnel failed")
+            raise ConnectionError("SSH tunnel failed")
 
     def disconnect(self, lease_id: str) -> None:
         with self._lock:
