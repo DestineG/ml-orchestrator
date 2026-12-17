@@ -415,6 +415,34 @@ class LocalControlService(ControlService):
         self._dispatch_relay_queue()
         return self.store.state(started.track_id)
 
+    def _submit_workflow_track(
+        self,
+        track_id: str,
+        attempt_id: str,
+        target_id: str,
+        spec: ExperimentSpec,
+        policy: ExperimentPolicy,
+        inputs: Inputs,
+        relay: RelayPlacement | None = None,
+    ) -> TrackState:
+        """Enroll a durable workflow intent using the regular admission path."""
+        track = TrackRecord(
+            track_id, spec, policy, attempt_id, *inputs, target_id=target_id
+        )
+        with self.store.track_lock(track_id):
+            with self.store.lock:
+                existing = self.store.data.tracks.get(track_id)
+                if existing:
+                    if existing.attempt_id != attempt_id:
+                        raise IdempotencyConflictError()
+                    return self.store.state(track_id)
+            digest = self._digest(relay, ["workflow", track.to_dict()])
+            if relay:
+                self._affinity_target(relay, target_id)
+            self._begin(track, relay, digest)
+        self._dispatch_relay_queue()
+        return self.store.state(track_id)
+
     @staticmethod
     def _digest(relay: RelayPlacement | None, payload: list[object]) -> str:
         return (

@@ -1,4 +1,51 @@
+from .advisor import (
+    AdvisorAction,
+    RightSizingAdvisor,
+    RoutingRecommendation,
+    TargetProfile,
+)
 from .local_service import LocalControlService as LocalControlService
 from .targets import ExecutionTarget, TargetRecord, TargetResolver
+from .workflow import (
+    WORKFLOW_WAL_SCHEMA_VERSION,
+    ArtifactBinding,
+    ArtifactBridgeReceipt,
+    ArtifactSource,
+    InputSlot,
+    NodeState,
+    NodeStatus,
+    Submission,
+    WorkflowEngine,
+    WorkflowJournal,
+    WorkflowNode,
+    WorkflowReceipt,
+    WorkflowSpec,
+    WorkflowState,
+    WorkflowStatus,
+)
 
-__all__ = ["ExecutionTarget", "LocalControlService", "TargetRecord", "TargetResolver"]
+__all__ = [
+    "WORKFLOW_WAL_SCHEMA_VERSION",
+    "AdvisorAction",
+    "ArtifactBinding",
+    "ArtifactBridgeReceipt",
+    "ArtifactSource",
+    "ExecutionTarget",
+    "InputSlot",
+    "LocalControlService",
+    "NodeState",
+    "NodeStatus",
+    "RightSizingAdvisor",
+    "RoutingRecommendation",
+    "Submission",
+    "TargetProfile",
+    "TargetRecord",
+    "TargetResolver",
+    "WorkflowEngine",
+    "WorkflowJournal",
+    "WorkflowNode",
+    "WorkflowReceipt",
+    "WorkflowSpec",
+    "WorkflowState",
+    "WorkflowStatus",
+]
