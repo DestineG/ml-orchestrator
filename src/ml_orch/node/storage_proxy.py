@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path, PureWindowsPath
-from typing import Any, TypeVar
+from typing import Any, BinaryIO, TypeVar
 from urllib.parse import unquote
 
 from ml_orch.contracts import Message, canonical_json
@@ -48,7 +48,7 @@ from ml_orch.contracts.storage import (
 )
 from ml_orch.contracts.workload import FileMutationFence, validate_checkpoint_path
 
-from .input_cache import InputCache
+from .input_cache import InputCache, verify_download
 
 T = TypeVar("T")
 
@@ -148,8 +148,8 @@ def _pack(root: Path, target: Path) -> Callable[[], None]:
     return verify
 
 
-def _extract(source: Path, dest: Path) -> None:
-    with tarfile.open(source) as archive:
+def _extract(source: BinaryIO, dest: Path) -> None:
+    with tarfile.open(fileobj=source) as archive:
         for member in archive:
             name = member.name
             if (
@@ -209,8 +209,10 @@ class StorageProxyCore:
         on_fatal_storage_error: Callable[[MlOrchError], None] | None = None,
         failure_tolerance_s: float = 60,
         input_cache: InputCache | None = None,
+        resume_from_object_id: str | None = None,
     ):
         self.input_cache = input_cache
+        self._resume_from_object_id = resume_from_object_id
         self.backend = backend
         self.policy = policy
         self.template = policy if policy.active_attempt_id == "{attempt_id}" else None
@@ -224,6 +226,9 @@ class StorageProxyCore:
         self._failure_lock = threading.Lock()
 
     def bind_attempt(self, body: StartJobBody, work: Path) -> None:
+        self._resume_from_object_id = (
+            body.resume_from.object_id if body.resume_from else None
+        )
         if self.template:
             self.policy = replace(
                 bind_policy(self.template, body.track_id, body.fence.attempt_id),
@@ -387,23 +392,31 @@ class StorageProxyCore:
 
         def stage(folder: Path) -> Path:
             tmp = folder / "data"
-            if self.input_cache and not any(
-                part in ref.uri
-                for part in ("/checkpoints/", "/manifests/", "/manifest.")
+            tree = folder / "tree"
+
+            def extract(src: BinaryIO) -> None:
+                tree.mkdir()
+                _extract(src, tree)
+
+            consume = extract if ref.packaging == ObjectPackaging.TAR else None
+            if (
+                self.input_cache
+                and ref.object_id != self._resume_from_object_id
+                and not any(
+                    part in f"/{ref.uri.lstrip('/')}"
+                    for part in ("/checkpoints/", "/manifests/", "/manifest.")
+                )
             ):
                 self.input_cache.materialize(
-                    ref, tmp, lambda path: self.backend.get_file(ref, str(path))
+                    ref,
+                    tmp,
+                    lambda path: self.backend.get_file(ref, str(path)),
+                    consume=consume,
                 )
             else:
                 self.backend.get_file(ref, str(tmp))
-                if _hash(tmp) != ref.sha256 or tmp.stat().st_size != ref.size:
-                    raise StorageIntegrityError()
-            if ref.packaging == ObjectPackaging.TAR:
-                tree = Path(folder) / "tree"
-                tree.mkdir()
-                _extract(tmp, tree)
-                tmp = tree
-            return tmp
+                verify_download(tmp, ref, consume)
+            return tree if consume else tmp
 
         if sys.platform == "win32":
             dest.parent.mkdir(parents=True, exist_ok=True)

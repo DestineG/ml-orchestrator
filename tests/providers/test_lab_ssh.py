@@ -915,3 +915,33 @@ def test_recycle_rejects_unmanaged(lab: Remote) -> None:
     with pytest.raises(UnsupportedCapabilityError):
         provider.recycle(key, cfg)
     assert provider.release(key)
+
+
+def test_recycle_collected_cgroup(lab: Remote, monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = lab.provider()
+    key = provider.acquire("collect", CPU).lease_id
+    provider.bootstrap(key, NodeBootstrapConfig(("true",)))
+    command = lab.command
+    read = Path.read_text
+    vanished = []
+
+    def show(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if "ControlGroup" in args:
+            return subprocess.CompletedProcess(args, 0, ("/user/" + args[3]).encode())
+        return command(args, **kwargs)
+
+    def collected(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path.name == "cgroup.events":
+            vanished.append(path)
+            raise FileNotFoundError()
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(lab, "command", show)
+    monkeypatch.setattr(Path, "read_text", collected)
+    provider.recycle(
+        key,
+        NodeBootstrapConfig(
+            ("true",), {"ML_ORCH_LEASE_EPOCH": "1", "ML_ORCH_HANDOFF_TOKEN": "next"}
+        ),
+    )
+    assert len(vanished) == 1

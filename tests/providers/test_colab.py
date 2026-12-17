@@ -165,6 +165,7 @@ def test_capabilities_and_billing(tmp_path: Path) -> None:
     assert provider.account_id == "research"
     caps = provider.capabilities()
     assert caps.provider_name == "colab"
+    assert caps.supports_idle_watchdog is True
     assert caps.resource_ownership is ResourceOwnership.EPHEMERAL_OWNED
     assert caps.preemptible and caps.max_session_s == 86400
     assert caps.supports_self_release and not caps.supports_native_deadline

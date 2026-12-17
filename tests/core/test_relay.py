@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from threading import Barrier
+from unittest.mock import patch
 
 import pytest
 from test_control import Rig
@@ -15,13 +19,15 @@ from ml_orch.contracts.enums import BillingUnit as B
 from ml_orch.contracts.enums import LeaseState as L
 from ml_orch.contracts.enums import ManifestKind as M
 from ml_orch.contracts.errors import (
+    BudgetExceededError,
     GenerationConflictError,
     IdempotencyConflictError,
+    PolicyFrozenError,
     TargetUnavailableError,
 )
 from ml_orch.contracts.spec_policy import TrackState
 from ml_orch.core import LocalControlService
-from ml_orch.core.ledger import ControlStateStore
+from ml_orch.core.ledger import ControlStateStore, LeaseRecord
 from ml_orch.providers.compute.mock import MockComputeProvider
 
 
@@ -32,7 +38,9 @@ def warm(rig: Rig) -> Rig:
     def reset(key: str, config: NodeBootstrapConfig) -> None:
         assert config.env["ML_ORCH_LEASE_ID"] == key
         rig.health = replace(
-            rig.health, lease_epoch=int(config.env["ML_ORCH_LEASE_EPOCH"])
+            rig.health,
+            lease_epoch=int(config.env["ML_ORCH_LEASE_EPOCH"]),
+            handoff_token=config.env["ML_ORCH_HANDOFF_TOKEN"],
         )
 
     rig.provider.recycle_hook = reset
@@ -208,10 +216,12 @@ def test_liability(warm: Rig, unit: B) -> None:
         else:
             cost = track.spent_cu if unit is B.CU else track.spent_usd
             assert 0 < cost < 2
-            assert lease.realized_unsettled == pytest.approx(cost)
-            assert lease.initial_reservation == pytest.approx(2 + cost)
+            assert lease.realized_unsettled >= cost
+            assert lease.initial_reservation == pytest.approx(
+                2 + lease.realized_unsettled
+            )
             before = s.ledger.available
-            warm.provider.deduct_billing(cost)
+            warm.provider.deduct_billing(lease.realized_unsettled)
             s.ledger.update_account(warm.provider.get_billing())
             assert s.ledger.available == pytest.approx(before)
             assert s.list_leases()[0].realized_unsettled == pytest.approx(0)
@@ -327,3 +337,288 @@ def test_dead_idle_skipped(warm: Rig) -> None:
     warm.health = replace(warm.health, lease_epoch=0)
     assert warm.start().lease_id != state.lease_id
     assert warm.service.store.state(state.track_id).lease_state is L.RELEASED
+
+
+def test_parallel_relay_dispatch_after_unlock(warm: Rig) -> None:
+    s = warm.service
+    predecessor = warm.start()
+    barrier = Barrier(2, timeout=5)
+    dispatch = s._dispatch_relay_queue
+
+    def synchronized() -> None:
+        assert getattr(s.store._operation, "key", None) is None
+        barrier.wait()
+        dispatch()
+
+    def submit(key: str) -> TrackState:
+        return s.submit_experiment(
+            warm.spec,
+            warm.policy,
+            relay=replace(placement(predecessor), idempotency_key=key),
+        )
+
+    with (
+        patch.object(s, "_dispatch_relay_queue", synchronized),
+        ThreadPoolExecutor(2) as pool,
+    ):
+        states = list(pool.map(submit, ["one", "two"]))
+    assert len(s.store.data.relay_queue) == 2
+    assert all(state.attempt_state is A.PENDING for state in states)
+    with pytest.raises(GenerationConflictError, match="queued relays"):
+        s.remove_target("default")
+
+
+def test_detached_resume_ignores_successor_changes(warm: Rig) -> None:
+    s = warm.service
+    first = warm.start()
+    finish(warm, first)
+    second = warm.start()
+    assert second.lease_id == first.lease_id
+    with s.store.track_lock(first.track_id):
+        other = warm.reload()
+        other.update_policy(second.track_id, replace(warm.policy, max_cu=3))
+        resumed = s.resume_experiment(first.track_id, allow_restart_from_scratch=True)
+    assert resumed.generation == 2 and resumed.lease_id != second.lease_id
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_resume_unbound_queue(warm: Rig, cancel: bool) -> None:
+    s = warm.service
+    first = warm.start()
+    queued = s.submit_experiment(warm.spec, warm.policy, relay=placement(first))
+    if cancel:
+        s.stop_experiment(queued.track_id)
+    else:
+        finish(warm, first, M.TERMINAL_FAILED)
+    assert s.store.snapshot(queued.track_id)[2] is None
+    resumed = s.resume_experiment(queued.track_id, allow_restart_from_scratch=True)
+    assert resumed.generation == 2 and resumed.lease_state is L.OCCUPIED
+
+
+@pytest.mark.parametrize("watchdog", [False, True])
+def test_cold_boot_rejects_reuse(warm: Rig, watchdog: bool) -> None:
+    caps = replace(
+        warm.provider.capabilities(),
+        supports_self_release=not watchdog,
+        supports_idle_watchdog=watchdog,
+    )
+    s = warm.service
+    with patch.object(warm.provider, "capabilities", return_value=caps):
+        first = s.submit_experiment(
+            warm.spec, replace(warm.policy, allow_warm_reuse=False)
+        )
+        with pytest.raises(GenerationConflictError):
+            s.submit_experiment(warm.spec, warm.policy, relay=placement(first))
+        with pytest.raises(PolicyFrozenError):
+            s.update_policy(first.track_id, warm.policy)
+        assert finish(warm, first).lease_state is L.RELEASE_PENDING
+
+
+@pytest.mark.parametrize("token", [None, "wrong"])
+def test_missing_handoff_proof(warm: Rig, token: str | None) -> None:
+    first = warm.start()
+
+    def recycle(key: str, config: NodeBootstrapConfig) -> None:
+        warm.health = replace(warm.health, lease_epoch=1, handoff_token=token)
+
+    warm.provider.recycle_hook = recycle
+    assert finish(warm, first).lease_state is L.RELEASED
+
+
+@pytest.mark.parametrize(
+    "terminal", [A.SUCCEEDED, A.STOPPED, A.FAILED, A.LOST, A.FROZEN_CONFLICT]
+)
+def test_direct_release_spend_once(warm: Rig, terminal: A) -> None:
+    s = warm.service
+    state = s.submit_experiment(warm.spec, replace(warm.policy, allow_warm_reuse=False))
+    key = state.track_id
+    lease = s.store.current(key)[2]
+    s.store.save(lease=replace(lease, segment_started_at_s=time.time() - 9000))
+    if terminal is A.LOST:
+        warm.provider.preempt_lease(state.lease_id or "")
+    elif terminal is A.FROZEN_CONFLICT:
+        warm.storage.publish(state, warm.doc(M.TERMINAL_STOPPED))
+        warm.storage.publish(state, replace(warm.doc(M.TERMINAL_FAILED), seq=11))
+    else:
+        warm.storage.publish(state, warm.doc(M("TERMINAL_" + terminal.value)))
+    assert s.reconcile_track(key).attempt_state is terminal
+    s.reconcile_track(key)
+    s.reconcile_track(key)
+    track, attempt, _ = warm.reload().store.current(key)
+    assert attempt.segment_closed and track.spent_cu == 2
+    if terminal is A.FAILED:
+        with pytest.raises(BudgetExceededError):
+            s.resume_experiment(key, allow_restart_from_scratch=True)
+
+
+def test_ambiguous_increase_closes_at_larger_cap(warm: Rig) -> None:
+    s = warm.service
+    first = warm.start()
+    lease = s.list_leases()[0]
+    s.store.save(lease=replace(lease, segment_started_at_s=time.time() - 18000))
+    with (
+        patch.object(s.broker, "call", side_effect=TimeoutError),
+        pytest.raises(TimeoutError),
+    ):
+        s.update_policy(first.track_id, replace(warm.policy, max_cu=4))
+    warm.frozen = True
+    finish(warm, first)
+    track, attempt, lease = s.store.current(first.track_id)
+    assert attempt.segment_closed and track.spent_cu == lease.realized_unsettled == 4
+
+
+@pytest.mark.parametrize("relay", [True, False])
+def test_unfunded_warm_claim_never_falls_back(warm: Rig, relay: bool) -> None:
+    s = warm.service
+    first = warm.start()
+    finish(warm, first)
+    idle = s.list_leases()[0]
+    assert idle.hold_started_at_s and idle.active_segment_cap == pytest.approx(
+        450 / 3600
+    )
+    s.store.save(lease=replace(idle, hold_started_at_s=time.time() - 3600))
+    warm.provider.balance = 2.5
+    if relay:
+        failed = s.submit_experiment(
+            warm.spec, warm.policy, relay=placement(first, True)
+        )
+        assert s.store.snapshot(failed.track_id)[1].error_signature == "budget_exceeded"
+    else:
+        with pytest.raises(BudgetExceededError):
+            warm.start()
+    assert (
+        len(warm.provider.acquire_calls) == 1 and s.list_leases()[0].state is L.RELEASED
+    )
+
+
+def test_paired_idle_debit_does_not_credit_successor(warm: Rig) -> None:
+    s = warm.service
+    finish(warm, warm.start())
+    idle = s.list_leases()[0]
+    before = warm.provider.balance
+    warm.provider.deduct_billing(idle.realized_unsettled + 0.05)
+    debit = before - warm.provider.balance
+    s.ledger.record_billed_delta(
+        idle.request_id,
+        debit,
+        observation_id="hold",
+        snapshot=warm.provider.get_billing(),
+    )
+    idle = s.list_leases()[0]
+    assert idle.billed_since_reserve == pytest.approx(0.05)
+    start = time.time() - 360
+    s.store.save(lease=replace(idle, hold_started_at_s=start))
+    warm.start()
+    bound = s.list_leases()[0]
+    assert bound.segment_started_at_s and bound.hold_started_at_s is None
+    burn = (bound.segment_started_at_s - start) / 3600
+    assert bound.realized_unsettled == pytest.approx(burn - 0.05)
+    assert bound.billed_since_reserve == 0 and bound.active_segment_cap == 2
+    assert bound.reserved_remaining == pytest.approx(2 + burn - 0.05)
+    assert (
+        bound.reserved_at_observation_s
+        == s.store.data.billing_scopes[bound.billing_scope].last_observed_at_s
+    )
+
+
+def test_settlement_epoch_and_rollback(warm: Rig) -> None:
+    s = warm.service
+    first = warm.start()
+    track, attempt, lease = s.store.current(first.track_id)
+    scope = s.store.data.billing_scopes[lease.billing_scope]
+    scope = replace(scope, unpaired_last_drop=0.1, unattributed_cu=0.1)
+    older = replace(
+        lease,
+        request_id="0",
+        state=L.IDLE,
+        owner_track_id=None,
+        owner_attempt_id=None,
+        realized_unsettled=0.1,
+    )
+    leases = {"0": older}
+    assert s.ledger._settle(scope, leases) == scope and leases["0"] == older
+    older = replace(older, reserved_at_observation_s=0.0)
+    assert scope.billing
+    scope = replace(scope, billing=replace(scope.billing, balance=0.0))
+    with s.store.lock:
+        d = s.store.data
+        s.store.commit(
+            replace(
+                d,
+                leases={**d.leases, "0": older},
+                billing_scopes={lease.billing_scope: scope},
+            )
+        )
+    closed = s.ledger.close_segment(
+        track, replace(attempt, state=A.STOPPED), s.resolve("default")
+    )
+    assert closed.state is L.RELEASE_PENDING
+    assert s.store.data.leases["0"] == older
+    assert s.store.data.billing_scopes[lease.billing_scope] == scope
+
+
+@pytest.mark.parametrize("error", [OSError, GenerationConflictError, RuntimeError])
+def test_dispatch_continues_after_error(warm: Rig, error: type[Exception]) -> None:
+    s = warm.service
+    first = warm.start()
+    for key in ("q1", "q2"):
+        s.submit_experiment(
+            warm.spec, warm.policy, relay=replace(placement(first), idempotency_key=key)
+        )
+    with patch.object(s, "_dispatch_entry", side_effect=[error(), None]) as one:
+        s._dispatch_relay_queue()
+        assert one.call_count == 2
+
+
+def test_concurrent_claim_keeps_queue(warm: Rig) -> None:
+    s = warm.service
+    first = warm.start()
+    queued = s.submit_experiment(warm.spec, warm.policy, relay=placement(first))
+    with patch.object(s, "_dispatch_relay_queue"):
+        finish(warm, first)
+    idle = s.list_leases()[0]
+
+    def lost(*args: object) -> bool:
+        s.store.save(lease=replace(idle, state=L.RECYCLING))
+        return False
+
+    with patch.object(s, "_claim", lost):
+        s._dispatch_relay_queue()
+    assert s.store.state(queued.track_id).attempt_state is A.PENDING
+    assert len(s.store.data.relay_queue) == 1
+
+
+def test_release_pending_drops_request_lock(warm: Rig) -> None:
+    first = warm.start()
+    finish(warm, first, M.TERMINAL_FAILED)
+    s = warm.service
+    lease = s.list_leases()[0]
+    release = s.reconciler.release
+
+    def checked(request_id: str) -> LeaseRecord:
+        assert request_id not in getattr(s.store._operation, "req_locks", set())
+        return release(request_id)
+
+    with patch.object(s.reconciler, "release", checked):
+        assert s.reconciler.reconcile_lease(lease.request_id).state is L.RELEASED
+
+
+def test_debit_clamps_roundoff(warm: Rig) -> None:
+    warm.start()
+    s = warm.service
+    lease = s.list_leases()[0]
+    with s.store.lock:
+        d = s.store.data
+        scope = d.billing_scopes[lease.billing_scope]
+        assert scope.billing
+        scope = replace(
+            scope,
+            billing=replace(
+                scope.billing, observed_at_s=scope.billing.observed_at_s + 1
+            ),
+            unpaired_last_drop=0.1,
+            unattributed_cu=0.3 - 0.2,
+        )
+        s.store.commit(replace(d, billing_scopes={lease.billing_scope: scope}))
+    s.ledger.record_billed_delta(lease.request_id, 0.1, observation_id="fraction")
+    assert s.store.data.billing_scopes[lease.billing_scope].unattributed_cu == 0

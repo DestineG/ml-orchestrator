@@ -263,7 +263,9 @@ class Reconciler:
 
     def _check_conflict(self, track_id: str) -> bool:
         """A later listing can reveal conflicting facts after initial promotion."""
-        _, a, _ = self.store.current(track_id)
+        _, a, lease = self.store.snapshot(track_id)
+        if lease is None:
+            return False
         if a.state is A.FROZEN_CONFLICT:
             return True
         if not a.terminal:
@@ -438,6 +440,11 @@ class Reconciler:
 
     def _start_recycle(self, t: TrackRecord, a: AttemptRecord, l: LeaseRecord) -> bool:
         target = self.resolver.resolve(t.target_id)
+        caps = target.provider.capabilities()
+        if not l.reuse_enabled and (
+            caps.supports_idle_watchdog or caps.supports_self_release
+        ):
+            return False
         with self.store.lock:
             d = self.store.data
             queued = any(
@@ -486,75 +493,79 @@ class Reconciler:
         with self.store.request_os_lock(request_id):
             with self.store.lock:
                 l = self.store.data.leases[request_id]
-            if l.state is L.RELEASE_PENDING:
-                return self.release(request_id)
-            if l.state is not L.RECYCLING:
-                return l
-            target = self.resolver.resolve(l.target_id)
-            try:
+            if l.state is L.RECYCLING:
+                l = self._recycle_locked(l)
+        # release() may acquire the owner track lock.
+        return self.release(request_id) if l.state is L.RELEASE_PENDING else l
+
+    def _recycle_locked(self, l: LeaseRecord) -> LeaseRecord:
+        request_id = l.request_id
+        target = self.resolver.resolve(l.target_id)
+        try:
+            if (
+                not l.descriptor
+                or not l.handoff
+                or not l.last_attempt_id
+                or not l.hardware_profile
+                or l.recycle_started_at_s is None
+                or time.time() - l.recycle_started_at_s > target.recycle_timeout_s
+                or time.time() > l.handoff.deadline_s
+                or not target.provider.capabilities().supports_recycle
+            ):
+                raise GenerationConflictError("expired recycle intent")
+            key = l.descriptor.lease_id
+            config = target.bootstrap_config or self.resolver.bootstrap_config
+            env = dict(config.env)
+            env.update(self.resolver._idle_env(l, target))
+            for name in (
+                "ML_ORCH_ATTEMPT_ID",
+                "ML_ORCH_GENERATION",
+                "ML_ORCH_TRACK_ID",
+            ):
+                env.pop(name, None)
+            env.update(ML_ORCH_LEASE_ID=key, ML_ORCH_LEASE_EPOCH=str(l.lease_epoch))
+            if l.descriptor.gpu_ids:
+                env["ML_ORCH_GPU_IDS"] = env["CUDA_VISIBLE_DEVICES"] = ",".join(
+                    l.descriptor.gpu_ids
+                )
+            expiry = l.descriptor.expires_at_s
+            if expiry is not None:
+                env["ML_ORCH_LEASE_EXPIRES_AT_S"] = str(expiry)
+            self.resolver.broker.disconnect(key, target_id=l.target_id)
+            target.provider.recycle(key, replace(config, env=env))
+            self.resolver._probe(l, l.hardware_profile)
+            now = time.time()
+            until = now + min(l.idle_ttl_s, target.idle_ttl_s)
+            if expiry is not None:
+                until = min(until, expiry - 60)
+            with self.store.lock:
+                d = self.store.data
                 if (
-                    not l.descriptor
-                    or not l.handoff
-                    or not l.last_attempt_id
-                    or not l.hardware_profile
-                    or l.recycle_started_at_s is None
-                    or time.time() - l.recycle_started_at_s > target.recycle_timeout_s
-                    or time.time() > l.handoff.deadline_s
-                    or not target.provider.capabilities().supports_recycle
+                    until <= now
+                    or now > l.handoff.deadline_s
+                    or d.targets[l.target_id].state is not TargetState.ACTIVE
                 ):
-                    raise GenerationConflictError("expired recycle intent")
-                key = l.descriptor.lease_id
-                config = target.bootstrap_config or self.resolver.bootstrap_config
-                env = dict(config.env)
-                env.update(self.resolver._idle_env(l, target))
-                for name in (
-                    "ML_ORCH_ATTEMPT_ID",
-                    "ML_ORCH_GENERATION",
-                    "ML_ORCH_TRACK_ID",
-                ):
-                    env.pop(name, None)
-                env.update(ML_ORCH_LEASE_ID=key, ML_ORCH_LEASE_EPOCH=str(l.lease_epoch))
-                if l.descriptor.gpu_ids:
-                    env["ML_ORCH_GPU_IDS"] = env["CUDA_VISIBLE_DEVICES"] = ",".join(
-                        l.descriptor.gpu_ids
-                    )
-                expiry = l.descriptor.expires_at_s
-                if expiry is not None:
-                    env["ML_ORCH_LEASE_EXPIRES_AT_S"] = str(expiry)
-                self.resolver.broker.disconnect(key, target_id=l.target_id)
-                target.provider.recycle(key, replace(config, env=env))
-                self.resolver._probe(l, l.hardware_profile)
-                now = time.time()
-                until = now + min(l.idle_ttl_s, target.idle_ttl_s)
-                if expiry is not None:
-                    until = min(until, expiry - 60)
-                with self.store.lock:
-                    d = self.store.data
-                    if (
-                        until <= now
-                        or now > l.handoff.deadline_s
-                        or d.targets[l.target_id].state is not TargetState.ACTIVE
-                    ):
-                        raise GenerationConflictError()
-                    current = d.leases[request_id]
-                    if current.handoff != l.handoff or current.state is not L.RECYCLING:
-                        return current
-                    idle = replace(
-                        current.transition(L.IDLE),
-                        idle_since_s=now,
-                        idle_until_s=until,
-                        handoff=None,
-                        recycle_started_at_s=None,
-                    )
-                    self.store.save(
-                        lease=idle,
-                        attempt=replace(d.attempts[l.last_attempt_id], detached=True),
-                    )
-                    return idle
-            except Exception:  # noqa: BLE001 - fail closed on any provider error
-                with self.store.lock:
-                    current = self.store.data.leases[request_id]
-                    if current.state is not L.RECYCLING or current.handoff != l.handoff:
-                        return current
-                    self.store.save(lease=current.transition(L.RELEASE_PENDING))
-                return self.release(request_id)
+                    raise GenerationConflictError()
+                current = d.leases[request_id]
+                if current.handoff != l.handoff or current.state is not L.RECYCLING:
+                    return current
+                idle = replace(
+                    current.transition(L.IDLE),
+                    idle_since_s=now,
+                    idle_until_s=until,
+                    handoff=None,
+                    recycle_started_at_s=None,
+                )
+                self.store.save(
+                    lease=idle,
+                    attempt=replace(d.attempts[l.last_attempt_id], detached=True),
+                )
+                return idle
+        except Exception:  # noqa: BLE001 - fail closed on any provider error
+            with self.store.lock:
+                current = self.store.data.leases[request_id]
+                if current.state is not L.RECYCLING or current.handoff != l.handoff:
+                    return current
+                pending = current.transition(L.RELEASE_PENDING)
+                self.store.save(lease=pending)
+            return pending

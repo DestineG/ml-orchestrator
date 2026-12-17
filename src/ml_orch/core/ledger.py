@@ -106,6 +106,7 @@ class LeaseRecord(Message):
     reuse_enabled: bool = False
     idle_ttl_s: Count = 0
     idle_until_s: Amount | None = None
+    hold_started_at_s: Amount | None = None
     idle_since_s: Amount | None = None
     recycle_started_at_s: Amount | None = None
     handoff: Handoff | None = None
@@ -174,6 +175,7 @@ class AttemptRecord(Message):
     track_id: Name | None = None
     lease_epoch: Count = 0
     detached: bool = False
+    segment_closed: bool = False
     start_intent: StartJobRequest | None = None
     reserved_budget: Amount = 0
     low_util_warned: bool = False
@@ -410,6 +412,34 @@ _operation_locks: WeakValueDictionary[tuple[Path, str, str], RLock] = (
 )
 
 
+def _finalize_segment(
+    track: TrackRecord,
+    attempt: AttemptRecord,
+    lease: LeaseRecord,
+    unit: BillingUnit,
+    now: float,
+) -> tuple[TrackRecord, AttemptRecord, float]:
+    if attempt.segment_closed:
+        return track, attempt, 0.0
+    cap = attempt.reserved_budget
+    if attempt.pending_policy_ambiguous or attempt.pending_reservation is not None:
+        cap = max(
+            cap, attempt.previous_reservation or 0.0, attempt.pending_reservation or 0.0
+        )
+    start = lease.segment_started_at_s
+    if start is None:
+        start = lease.acquired_at_s
+    elapsed = max(0.0, now - start) if start is not None else 0.0
+    rate = 0.0 if unit is BillingUnit.NONE else lease.estimated_rate_per_hour
+    cost = min(cap, rate * (elapsed + 60.0) / 3600.0)
+    track = replace(
+        track,
+        spent_cu=track.spent_cu + (cost if unit is BillingUnit.CU else 0.0),
+        spent_usd=track.spent_usd + (cost if unit is BillingUnit.USD else 0.0),
+    )
+    return track, replace(attempt, segment_closed=True), cost
+
+
 class ControlStateStore:
     """Serialize writers across instances and processes. Publish in memory only after durable replace."""
 
@@ -543,7 +573,9 @@ class ControlStateStore:
                 yield
                 return
             with self.lock:
-                expected = self.snapshot(key) if key in self.data.tracks else None
+                expected = (
+                    self._operation_snapshot(key) if key in self.data.tracks else None
+                )
             previous = (
                 getattr(self._operation, "key", None),
                 getattr(self._operation, "expected", None),
@@ -562,11 +594,17 @@ class ControlStateStore:
             key = lease.owner_track_id
         return self.track_lock(key) if key is not None else nullcontext()
 
+    def _operation_snapshot(
+        self, key: str
+    ) -> tuple[TrackRecord, AttemptRecord, LeaseRecord | None]:
+        track, attempt, lease = self.snapshot(key)
+        return track, attempt, None if attempt.detached else lease
+
     def validate_operation(self) -> None:
         key = getattr(self._operation, "key", None)
         if key is None:
             return
-        actual = self.snapshot(key) if key in self.data.tracks else None
+        actual = self._operation_snapshot(key) if key in self.data.tracks else None
         if actual != self._operation.expected or (
             actual
             and self.data.targets[actual[0].target_id].state is TargetState.REMOVED
@@ -578,7 +616,7 @@ class ControlStateStore:
         self.commit(image)
         key = getattr(self._operation, "key", None)
         if key is not None and key in self.data.tracks:
-            self._operation.expected = self.snapshot(key)
+            self._operation.expected = self._operation_snapshot(key)
 
     def save(
         self,
@@ -589,6 +627,24 @@ class ControlStateStore:
     ) -> None:
         with self.lock:
             d = self.data
+            # Direct releases (including launch failures) close in the same WAL
+            # image as the terminal state. Unallocated attempts have no paid time.
+            if (
+                attempt
+                and lease
+                and attempt.track_id
+                and attempt.request_id == lease.request_id
+                and lease.owner_attempt_id == attempt.attempt_id
+                and AttemptStateMachine.is_terminal(attempt.state)
+                and not attempt.segment_closed
+            ):
+                track, attempt, _ = _finalize_segment(
+                    track or d.tracks[attempt.track_id],
+                    attempt,
+                    lease,
+                    d.billing_scopes[lease.billing_scope].billing_unit,
+                    time.time(),
+                )
             if track:
                 d = replace(d, tracks={**d.tracks, track.track_id: track})
             if attempt:
@@ -824,16 +880,42 @@ class BudgetLedger:
             ):
                 raise GenerationConflictError()
             self.check_cap(track, seg_amount)
-            if self.available < max(0.0, seg_amount - lease.active_segment_cap):
+            scope = d.billing_scopes[self.billing_scope]
+            start = next(
+                (
+                    stamp
+                    for stamp in (
+                        lease.hold_started_at_s,
+                        lease.idle_since_s,
+                        lease.recycle_started_at_s,
+                    )
+                    if stamp is not None
+                ),
+                now,
+            )
+            rate = (
+                0.0
+                if scope.billing_unit is BillingUnit.NONE
+                else lease.estimated_rate_per_hour
+            )
+            burn = rate * max(0.0, now - start) / 3600.0
+            realized = lease.realized_unsettled + max(
+                0.0, burn - lease.billed_since_reserve
+            )
+            if self.available + lease.reserved_remaining < realized + seg_amount:
                 raise BudgetExceededError()
             lease = replace(
                 self._configure(lease.transition(LeaseState.OCCUPIED), track, target),
                 owner_attempt_id=attempt.attempt_id,
                 owner_track_id=track.track_id,
                 segment_started_at_s=now,
+                hold_started_at_s=None,
+                realized_unsettled=realized,
+                billed_since_reserve=0.0,
+                reserved_at_observation_s=scope.last_observed_at_s,
                 idle_since_s=None,
                 idle_until_s=None,
-            ).with_cap(max(lease.active_segment_cap, seg_amount))
+            ).with_cap(seg_amount)
             d = self._assign(d, track, attempt, lease, seg_amount)
             self.store.commit_operation(
                 replace(d, leases={**d.leases, lease.request_id: lease})
@@ -852,18 +934,15 @@ class BudgetLedger:
             scope = d.billing_scopes[self.billing_scope]
             unit = scope.billing_unit
             rate = 0.0 if unit is BillingUnit.NONE else lease.estimated_rate_per_hour
-            elapsed = max(
-                0.0, now - (lease.segment_started_at_s or lease.acquired_at_s or now)
-            )
-            cost = min(attempt.reserved_budget, rate * (elapsed + 60.0) / 3600.0)
-            track = replace(
-                track,
-                spent_cu=track.spent_cu + (cost if unit is BillingUnit.CU else 0.0),
-                spent_usd=track.spent_usd + (cost if unit is BillingUnit.USD else 0.0),
-            )
+            track, attempt, cost = _finalize_segment(track, attempt, lease, unit, now)
             hold = (
                 rate
-                * (lease.idle_ttl_s + target.idle_watchdog_margin_s + 30.0)
+                * (
+                    lease.idle_ttl_s
+                    + target.recycle_timeout_s
+                    + target.idle_watchdog_margin_s
+                    + 30.0
+                )
                 / 3600.0
             )
             epoch = lease.lease_epoch + 1
@@ -875,6 +954,7 @@ class BudgetLedger:
                 lease.transition(LeaseState.RECYCLING),
                 lease_epoch=epoch,
                 recycle_started_at_s=now,
+                hold_started_at_s=now,
                 handoff=Handoff(
                     epoch,
                     attempt.attempt_id,
@@ -892,7 +972,7 @@ class BudgetLedger:
             if self.available + lease.reserved_remaining < closed.reserved_remaining:
                 # Keep the authorized reservation until absence is confirmed.
                 closed = lease.transition(LeaseState.RELEASE_PENDING)
-                leases[lease.request_id] = closed
+                leases = {**d.leases, lease.request_id: closed}
                 scope = d.billing_scopes[self.billing_scope]
             self.store.commit_operation(
                 replace(
@@ -917,17 +997,20 @@ class BudgetLedger:
                 break
             if (
                 lease.billing_scope != self.billing_scope
+                or scope.last_observed_at_s is None
+                or lease.reserved_at_observation_s is None
+                or scope.last_observed_at_s <= lease.reserved_at_observation_s
                 or not lease.realized_unsettled
                 or lease.state is LeaseState.RELEASED
             ):
                 continue
             credit = min(scope.unpaired_last_drop, lease.realized_unsettled)
             leases[key] = replace(
-                lease, realized_unsettled=lease.realized_unsettled - credit
+                lease, realized_unsettled=max(0.0, lease.realized_unsettled - credit)
             ).with_cap(lease.active_segment_cap)
             scope = replace(
                 scope,
-                unpaired_last_drop=scope.unpaired_last_drop - credit,
+                unpaired_last_drop=max(0.0, scope.unpaired_last_drop - credit),
                 unattributed_cu=max(0.0, scope.unattributed_cu - credit),
             )
         return scope
@@ -992,13 +1075,15 @@ class BudgetLedger:
                         lease,
                         billed_since_reserve=lease.billed_since_reserve
                         + (charged - settled),
-                        realized_unsettled=lease.realized_unsettled - settled,
-                        initial_reservation=lease.initial_reservation - settled,
+                        realized_unsettled=max(0.0, lease.realized_unsettled - settled),
+                        initial_reservation=max(
+                            0.0, lease.initial_reservation - settled
+                        ),
                     )
                     scope = replace(
                         scope,
-                        unattributed_cu=scope.unattributed_cu - charged,
-                        unpaired_last_drop=scope.unpaired_last_drop - delta,
+                        unattributed_cu=max(0.0, scope.unattributed_cu - charged),
+                        unpaired_last_drop=max(0.0, scope.unpaired_last_drop - delta),
                         observations={**scope.observations, observation_id: request_id},
                     )
             elif delta:

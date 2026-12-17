@@ -219,6 +219,10 @@ class LocalControlService(ControlService):
             if old.state is TargetState.REMOVED:
                 raise ValueError("removed target")
             if state is TargetState.REMOVED and any(
+                q.target_id == key for q in d.relay_queue
+            ):
+                raise GenerationConflictError("queued relays")
+            if state is TargetState.REMOVED and any(
                 l.target_id == key and l.state is not L.RELEASED
                 for l in d.leases.values()
             ):
@@ -401,13 +405,15 @@ class LocalControlService(ControlService):
             inputs = self.input_resolver(spec)
         key = uuid4().hex
         with self.store.track_lock(key):
-            return self._begin(
+            started = self._begin(
                 TrackRecord(
                     key, spec, policy, uuid4().hex, *inputs, target_id=target.target_id
                 ),
                 relay,
                 digest,
             )
+        self._dispatch_relay_queue()
+        return self.store.state(started.track_id)
 
     @staticmethod
     def _digest(relay: RelayPlacement | None, payload: list[object]) -> str:
@@ -503,6 +509,12 @@ class LocalControlService(ControlService):
                     in (L.ALLOCATING, L.BOOTSTRAPPING, L.OCCUPIED, L.RECYCLING, L.IDLE)
                     and (lease.owner_attempt_id or lease.last_attempt_id)
                     == prior.attempt_id
+                    and (
+                        lease.reuse_enabled
+                        or not (
+                            caps.supports_self_release or caps.supports_idle_watchdog
+                        )
+                    )
                     and (not prior.stop or prior.detached)
                     and (
                         lease.state is not L.IDLE
@@ -541,14 +553,16 @@ class LocalControlService(ControlService):
                     )
                     self._fail_queued(entry, reason)
                     raise
-            if lease.state is L.IDLE:
-                self._dispatch_relay_queue()
             return self.store.state(key)
         if warm:
             self.sweep_idle(t.target_id)
-            self._dispatch_relay_queue()
             for candidate in self._candidates(t):
-                if self._claim(t, a, candidate, target):
+                try:
+                    claimed = self._claim(t, a, candidate, target)
+                except BudgetExceededError:
+                    self._release_idle(candidate)
+                    raise
+                if claimed:
                     return self._launch(key)
         return self._cold(t, a, target)
 
@@ -635,12 +649,12 @@ class LocalControlService(ControlService):
             with self.store.request_os_lock(l.request_id):
                 t, a, l = self.store.current(key)
                 if l.state is not L.ALLOCATING:
-                    return self.reconcile_track(key)
+                    return self._reconcile_track(key)
                 if l.acquire_sent:
                     # A crash after intent publication may have lost the reply.
                     self.store.save(lease=l.transition(L.ALLOCATION_UNKNOWN))
                     self.broker.changes(before)
-                    return self.reconcile_track(key)
+                    return self._reconcile_track(key)
                 l = replace(l, acquire_sent=True)
                 self.store.save(lease=l)
                 try:
@@ -842,7 +856,7 @@ class LocalControlService(ControlService):
                 or l.state not in (L.OCCUPIED, L.UNKNOWN)
                 or AttemptStateMachine.is_terminal(a.state)
             ):
-                return self.reconcile_track(track_id)
+                return self._reconcile_track(track_id)
             observed = self.broker.poll_once(
                 l.lease_id, a.fence(l), log_offset=log_offset
             )
@@ -864,6 +878,13 @@ class LocalControlService(ControlService):
             target = self.resolve(self.store.current(track_id)[0].target_id)
             t, a, l = self.store.current(track_id)
             before = self.store.state(track_id)
+            caps = target.provider.capabilities()
+            if (
+                policy.allow_warm_reuse
+                and not l.reuse_enabled
+                and (caps.supports_self_release or caps.supports_idle_watchdog)
+            ):
+                raise PolicyFrozenError()
             if (
                 not a.start_accepted
                 or a.stop
@@ -987,7 +1008,7 @@ class LocalControlService(ControlService):
             )
             reply.fence.require_current(fence)
             if AttemptStateMachine.is_terminal(reply.state):
-                return self.reconcile_track(track_id)
+                return self._reconcile_track(track_id)
             if l.state is L.UNKNOWN:
                 l = l.transition(L.OCCUPIED)
             self.store.save(attempt=replace(a, state=A.DRAINING), lease=l)
@@ -1011,8 +1032,8 @@ class LocalControlService(ControlService):
                 if replay:
                     return replay
                 target_id = self._affinity_target(relay, target_id)
-            target = self.resolve(self.store.current(track_id)[0].target_id)
-            t, a, l = self.store.current(track_id)
+            t, a, l = self.store.snapshot(track_id)
+            target = self.resolve(t.target_id)
             if a.state is A.FROZEN_CONFLICT or not AttemptStateMachine.is_terminal(
                 a.state
             ):
@@ -1028,14 +1049,15 @@ class LocalControlService(ControlService):
                 )
             ):
                 raise ValueError("incompatible storage namespace")
-            if not a.detached and l.state is L.RELEASE_PENDING and not crossing:
-                l = self.reconciler.release(l.request_id)
-            if not a.detached and l.state is not L.RELEASED:
-                raise GenerationConflictError("release unconfirmed")
+            if l is not None and not a.detached:
+                if l.state is L.RELEASE_PENDING and not crossing:
+                    l = self.reconciler.release(l.request_id)
+                if l.state is not L.RELEASED:
+                    raise GenerationConflictError("release unconfirmed")
             if self.reconciler.check_conflict(track_id):
                 raise GenerationConflictError("conflicting terminal manifests")
             self.reconciler.recheck_lost(track_id)
-            t, _, _ = self.store.current(track_id)
+            t, _, _ = self.store.snapshot(track_id)
             if not t.resume_anchor and not allow_restart_from_scratch:
                 raise ValueError("no verified resume anchor")
             if t.resume_anchor:
@@ -1051,7 +1073,7 @@ class LocalControlService(ControlService):
                         if destination.storage.head(ref.object_id) != ref:
                             raise StorageIntegrityError(ref.object_id)
                         verify(destination.storage, ref)
-            return self._begin(
+            started = self._begin(
                 replace(
                     t,
                     attempt_id=uuid4().hex,
@@ -1062,6 +1084,8 @@ class LocalControlService(ControlService):
                 relay,
                 digest,
             )
+        self._dispatch_relay_queue()
+        return self.store.state(started.track_id)
 
     def _probe(self, l: LeaseRecord, hw: HardwareRequirement) -> None:
         target = self.resolve(l.target_id)
@@ -1073,11 +1097,7 @@ class LocalControlService(ControlService):
         if (
             health.lease_epoch != l.lease_epoch
             or health.bound_fence is not None
-            or (
-                l.handoff
-                and health.handoff_token is not None
-                and health.handoff_token != l.handoff.token
-            )
+            or (l.handoff and health.handoff_token != l.handoff.token)
             or (
                 target.provider.capabilities().supports_idle_watchdog
                 and not health.idle_guard_ready
@@ -1164,62 +1184,71 @@ class LocalControlService(ControlService):
         for entry in sorted(queue, key=lambda q: q.affinity_request_id is None):
             if entry.target_id not in self._targets:
                 continue
-            with self.store.track_lock(entry.track_id):
-                with self.store.lock:
-                    d = self.store.data
-                    if entry not in d.relay_queue:
-                        continue
-                    t = d.tracks[entry.track_id]
-                    a = d.attempts[entry.attempt_id]
-                    active = d.targets[t.target_id].state is TargetState.ACTIVE
-                    l = d.leases.get(entry.affinity_request_id or "")
-                reason = "target_draining" if not active else "relay_lease_lost"
-                if active:
-                    target = self.resolve(t.target_id)
-                    if l and l.state in (
-                        L.ALLOCATING,
-                        L.BOOTSTRAPPING,
-                        L.RECYCLING,
-                        L.OCCUPIED,
-                        L.ALLOCATION_UNKNOWN,
-                        L.UNKNOWN,
-                    ):
-                        if not l.lease_id or l.state not in (L.OCCUPIED, L.UNKNOWN):
-                            continue
-                        try:
-                            if target.provider.inspect(l.lease_id).state not in (
-                                P.ABSENT,
-                                P.UNHEALTHY,
-                            ):
-                                continue
-                        except (OSError, MlOrchError, RuntimeError):
-                            continue
-                    candidates = (
-                        ([l] if l and l.state is L.IDLE else [])
-                        if entry.affinity_request_id
-                        else self._candidates(t)
-                    )
-                    if not entry.affinity_request_id and not candidates:
-                        continue
-                    claimed = False
-                    for candidate in candidates:
-                        try:
-                            claimed = self._claim(t, a, candidate, target)
-                        except BudgetExceededError:
-                            reason = "budget_exceeded"
-                            self._release_idle(candidate)
-                            break
-                        if claimed:
-                            break
+            try:
+                self._dispatch_entry(entry)
+            except (OSError, MlOrchError, RuntimeError, ValueError):
+                # Another controller may have won, or this target may be offline.
+                # The WAL retains any unfinished queue or launch intent.
+                continue
+
+    def _dispatch_entry(self, entry: RelayQueueEntry) -> None:
+        with self.store.track_lock(entry.track_id):
+            with self.store.lock:
+                d = self.store.data
+                if entry not in d.relay_queue:
+                    return
+                t = d.tracks[entry.track_id]
+                a = d.attempts[entry.attempt_id]
+                active = d.targets[t.target_id].state is TargetState.ACTIVE
+                l = d.leases.get(entry.affinity_request_id or "")
+            reason = "target_draining" if not active else "relay_lease_lost"
+            if active:
+                target = self.resolve(t.target_id)
+                if l and l.state in (
+                    L.ALLOCATING,
+                    L.BOOTSTRAPPING,
+                    L.RECYCLING,
+                    L.OCCUPIED,
+                    L.ALLOCATION_UNKNOWN,
+                    L.UNKNOWN,
+                ):
+                    if not l.lease_id or l.state not in (L.OCCUPIED, L.UNKNOWN):
+                        return
+                    try:
+                        if target.provider.inspect(l.lease_id).state not in (
+                            P.ABSENT,
+                            P.UNHEALTHY,
+                        ):
+                            return
+                    except (OSError, MlOrchError, RuntimeError):
+                        return
+                candidates = (
+                    ([l] if l and l.state is L.IDLE else [])
+                    if entry.affinity_request_id
+                    else self._candidates(t)
+                )
+                if not entry.affinity_request_id and not candidates:
+                    return
+                for candidate in candidates:
+                    try:
+                        claimed = self._claim(t, a, candidate, target)
+                    except BudgetExceededError:
+                        self._fail_queued(entry, "budget_exceeded")
+                        self._release_idle(candidate)
+                        return
                     if claimed:
                         self._launch(t.track_id)
-                        continue
-                    if entry.allow_cold_fallback:
-                        try:
-                            self._cold(t, a, target)
-                            continue
-                        except BudgetExceededError:
-                            reason = "budget_exceeded"
-                        except TargetUnavailableError:
-                            pass
-                self._fail_queued(entry, reason)
+                        return
+                    with self.store.lock:
+                        current = self.store.data.leases[candidate.request_id]
+                        if current.state in (L.OCCUPIED, L.RECYCLING):
+                            return
+                if entry.allow_cold_fallback:
+                    try:
+                        self._cold(t, a, target)
+                        return
+                    except BudgetExceededError:
+                        reason = "budget_exceeded"
+                    except TargetUnavailableError:
+                        pass
+            self._fail_queued(entry, reason)

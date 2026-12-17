@@ -97,6 +97,10 @@ class IdleGuard:
         with acquire_lock(self.lock, wait=True):
             state = self._read(epoch)
             now = self.clock()
+            if state["phase"] == "BUSY" and state.get("bound_fence") == fence.to_dict():
+                if now + backstop_s > state["backstop_deadline_s"]:
+                    self._save(state, backstop_deadline_s=now + backstop_s)
+                return
             if (
                 fence.lease_id != self.lease_id
                 or state["phase"] not in ("IDLE", "ROTATING")
@@ -223,8 +227,16 @@ def main() -> None:
         subprocess.run(args.release_cmd, check=True, timeout=30)
 
     with acquire_lock(guard.root / "process.lock"):
-        while not guard.poll_once(release, job_lock_path=args.job_lock):
-            time.sleep(0.5)
+        delay = 0.5
+        while True:
+            try:
+                if guard.poll_once(release, job_lock_path=args.job_lock):
+                    return
+                delay = 0.5
+            except Exception:  # noqa: BLE001 - the watchdog must survive provider errors
+                # Keep the release intent alive across transient provider failures.
+                delay = min(30.0, delay * 2)
+            time.sleep(delay)
 
 
 if __name__ == "__main__":

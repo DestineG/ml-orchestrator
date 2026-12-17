@@ -4,13 +4,13 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
 from ml_orch.contracts.errors import GenerationConflictError
 from ml_orch.contracts.runtime_api import UpdatePolicyBody, UpdatePolicyRequest
-from ml_orch.node.idle_guard import IdleGuard
+from ml_orch.node.idle_guard import IdleGuard, main
 from ml_orch.node.job_supervisor import acquire_lock
 from ml_orch.node.runtime_service import TERMINAL, RuntimeService
 
@@ -22,8 +22,13 @@ def test_rotation_and_job_lock(tmp_path: Path) -> None:
     guard = IdleGuard(tmp_path, "lease", clock=lambda: now)
     assert guard.arm(0, 100, lease_expires_at_s=150) == 120
     guard.claim(0, F, 50)
+    guard.claim(0, F, 60)
+    guard.claim(0, F, 10)
+    assert json.loads(guard.path.read_bytes())["backstop_deadline_s"] == 160
     with pytest.raises(GenerationConflictError):
-        guard.claim(0, F, 60)
+        guard.claim(0, replace(F, generation=2), 60)
+    with pytest.raises(GenerationConflictError):
+        guard.claim(1, F, 60)
     now += 2
     assert not guard.terminal(0, retain=True, idle_timeout_s=80)
     guard.begin_rotation(0, 1)
@@ -131,3 +136,48 @@ def test_detached_guard(tmp_path: Path) -> None:
         timeout=10,
     )
     assert marker.read_text() == "lease"
+
+
+def test_guard_loop_retries(tmp_path: Path) -> None:
+    argv = [
+        "guard",
+        "--guard-dir",
+        str(tmp_path),
+        "--lease-id",
+        "lease",
+        "--release-cmd",
+        "release",
+    ]
+    with (
+        patch.dict(os.environ),
+        patch.object(sys, "argv", argv),
+        patch.object(
+            IdleGuard, "poll_once", side_effect=[OSError(), RuntimeError(), True]
+        ) as poll,
+        patch("ml_orch.node.idle_guard.time.sleep") as sleep,
+    ):
+        main()
+        assert poll.call_count == 3
+        assert [c.args[0] for c in sleep.call_args_list] == [1, 2]
+
+
+def test_failed_job_never_retained(tmp_path: Path) -> None:
+    proxy, _, req = setup_job(tmp_path, "raise SystemExit(1)")
+    guard = IdleGuard(tmp_path / "guard", "lease")
+    guard.arm(0, 30)
+    release = Mock()
+    service = RuntimeService(
+        tmp_path / "node",
+        proxy,
+        idle_guard=guard,
+        idle_watchdog_timeout_s=30,
+        supports_self_release=True,
+        on_terminal=release,
+    )
+    try:
+        body = replace(req.body, policy=replace(req.body.policy, allow_warm_reuse=True))
+        service.start_job(replace(req, body=body))
+        wait(lambda: release.called)
+        assert service.state.value == "FAILED" and not guard.status()[0]
+    finally:
+        service.close()

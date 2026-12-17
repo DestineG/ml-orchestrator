@@ -186,7 +186,7 @@ def _cpu(unified: bool, paths: list[Path]) -> int | None:
     for path in paths:
         if unified:
             cpus = _read(path / "cpuset.cpus.effective")
-            if cpus is not None:
+            if cpus:
                 limits.append(_cpuset(cpus) * 1000)
             raw = _read(path / "cpu.max")
             if raw is None:
@@ -260,12 +260,14 @@ def discover_resources(
     shm_path: Path = Path("/dev/shm"),
 ) -> Resources:
     cpu = total = available = free = size = None
+    unified = False
+    paths: list[Path] = []
     with suppress(OSError, ValueError):
         unified, paths = cgroup_paths(proc_root, cgroup_root)
-        with suppress(OSError, ValueError):
-            cpu = _cpu(unified, paths)
-        with suppress(OSError, ValueError, AttributeError):
-            total, available = _ram(proc_root, paths if unified else [])
+    with suppress(OSError, ValueError):
+        cpu = _cpu(unified, paths)
+    with suppress(OSError, ValueError, AttributeError):
+        total, available = _ram(proc_root, paths if unified else [])
     statvfs = getattr(os, "statvfs", None)
     if statvfs and os.name == "posix":
         with suppress(OSError, AttributeError):

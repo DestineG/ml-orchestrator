@@ -501,7 +501,7 @@ class RuntimeService:
             self._thread.join()
         if self._sampler:
             self._sampler.stop(timeout_s=2.1)
-            if self.state == State.RUNNING:
+            if self.state in (State.RUNNING, State.DRAINING):
                 # Optional telemetry must never trigger _save's disk-full stop.
                 usage = self._sampler.snapshot(time.monotonic(), terminal=True)
                 with suppress(OSError):
@@ -1167,7 +1167,8 @@ class RuntimeService:
             if self.idle_guard:
                 releasing = self.idle_guard.terminal(
                     self.lease_epoch,
-                    retain=self.wal.get(
+                    retain=state in (State.SUCCEEDED, State.STOPPED)
+                    and self.wal.get(
                         "allow_warm_reuse", self.body.policy.allow_warm_reuse
                     ),
                     idle_timeout_s=self.idle_watchdog_timeout_s,

@@ -172,3 +172,116 @@ def test_process_dedup(tmp_path: Path) -> None:
     with ProcessPoolExecutor(max_workers=2) as pool:
         assert list(pool.map(_download, [tmp_path] * 2, ["a", "b"])) == [b"shared"] * 2
     assert (tmp_path / "calls").read_bytes() == b"x"
+
+
+@pytest.mark.parametrize("rebuild", [True, False])
+def test_hardlink_quarantined(tmp_path: Path, rebuild: bool) -> None:
+    cache = InputCache(tmp_path / "cache", min_free_bytes=0)
+    dest = tmp_path / "dest"
+    obj = populate(cache, dest, b"safe")
+    outside = tmp_path / "outside"
+    outside.hardlink_to(obj)
+    if rebuild:
+        cache.index.write_text("{")
+    calls = []
+
+    def fetch(path: Path) -> None:
+        calls.append(path)
+        path.write_bytes(b"safe")
+
+    cache.materialize(reference(b"safe"), dest, fetch)
+    assert len(calls) == 1 and outside.read_bytes() == b"safe"
+    assert obj.stat().st_nlink == 1 and not outside.samefile(obj)
+
+
+def test_rebuild_skips_unreadable_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = InputCache(tmp_path / "cache", min_free_bytes=0)
+    bad, good = (populate(cache, tmp_path / "dest", data) for data in (b"bad", b"good"))
+    cache.index.unlink()
+    original = cache._path
+
+    def inaccessible(key: str) -> Path:
+        if key == bad.name:
+            raise OSError()
+        return original(key)
+
+    monkeypatch.setattr(cache, "_path", inaccessible)
+    assert set(cache._load()) == {good.name}
+
+
+def test_tar_hit_uses_verified_descriptor(tmp_path: Path) -> None:
+    backend = LocalDirBackend(tmp_path / "store")
+    cache = InputCache(tmp_path / "cache", min_free_bytes=0)
+    policy = StorageProxyPolicy("local_dir", "a", (str(tmp_path),), "out", ("inputs",))
+    proxy = StorageProxyCore(backend, policy, input_cache=cache)
+    src = tmp_path / "src"
+    src.write_bytes(b"payload")
+    archive = tmp_path / "archive"
+    with tarfile.open(archive, "w") as tar:
+        tar.add(src, arcname="src")
+    ref = backend.put_file(str(archive), "inputs/a", packaging=ObjectPackaging.TAR)
+    proxy.download(DownloadRequest(ref, str(tmp_path / "one")))
+    verified: list[int] = []
+    check = FileMutationFence.assert_unchanged_fd
+
+    def record(self: FileMutationFence, fd: int) -> None:
+        check(self, fd)
+        verified.append(fd)
+
+    with (
+        patch.object(FileMutationFence, "assert_unchanged_fd", record),
+        patch.object(tarfile, "open", wraps=tarfile.open) as opened,
+        patch.object(backend, "get_file", side_effect=AssertionError),
+    ):
+        proxy.download(DownloadRequest(ref, str(tmp_path / "two")))
+        assert opened.call_args.kwargs["fileobj"].closed
+        assert len(verified) >= 3 and verified[-1] == verified[-2]
+    assert (tmp_path / "two" / "src").read_bytes() == b"payload"
+
+
+@pytest.mark.parametrize(
+    "uri", ["checkpoints/a", "manifests/a", "manifest.1", "inputs/resume"]
+)
+def test_proxy_cache_exclusions(tmp_path: Path, uri: str) -> None:
+    from .test_runtime import setup_job
+
+    proxy, backend, req = setup_job(tmp_path)
+    proxy.input_cache = InputCache(tmp_path / "cache", min_free_bytes=0)
+    proxy.policy = replace(proxy.policy, remote_read_prefixes=(uri,))
+    ref = backend.put_file(str(tmp_path / "train.py"), uri)
+    proxy.bind_attempt(
+        replace(req.body, resume_from=ref if uri == "inputs/resume" else None), tmp_path
+    )
+    with patch.object(proxy.input_cache, "materialize", side_effect=AssertionError):
+        proxy.download(DownloadRequest(ref, str(tmp_path / "out")))
+    assert (tmp_path / "out").read_bytes() == (tmp_path / "train.py").read_bytes()
+
+
+def test_mutation_during_tar_extraction_rejects_tree(tmp_path: Path) -> None:
+    from typing import BinaryIO
+
+    from ml_orch.node import storage_proxy
+
+    backend = LocalDirBackend(tmp_path / "store")
+    cache = InputCache(tmp_path / "cache", min_free_bytes=0)
+    policy = StorageProxyPolicy("local_dir", "a", (str(tmp_path),), "out", ("inputs",))
+    proxy = StorageProxyCore(backend, policy, input_cache=cache)
+    archive = tmp_path / "archive"
+    with tarfile.open(archive, "w"):
+        pass
+    ref = backend.put_file(str(archive), "inputs/a", packaging=ObjectPackaging.TAR)
+    proxy.download(DownloadRequest(ref, str(tmp_path / "one")))
+    original = storage_proxy._extract
+
+    def mutate(src: BinaryIO, dest: Path) -> None:
+        original(src, dest)
+        os.ftruncate(src.fileno(), 0)
+
+    with (
+        patch.object(storage_proxy, "_extract", mutate),
+        pytest.raises(StorageIntegrityError),
+    ):
+        proxy.download(DownloadRequest(ref, str(tmp_path / "two")))
+    assert not (tmp_path / "two").exists()

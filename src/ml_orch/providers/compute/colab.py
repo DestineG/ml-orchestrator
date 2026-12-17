@@ -57,6 +57,7 @@ _CAPS = ComputeCapabilities(
     max_session_s=86400,
     billing_unit=BillingUnit.CU,
     supports_self_release=True,
+    supports_idle_watchdog=True,
     supports_recycle=True,
     supports_input_cache=True,
     supports_native_deadline=False,

@@ -343,3 +343,34 @@ def test_runtime_hints_and_slow_probe(
         thread.join()
         server.server_close()
         svc.close()
+
+
+def test_inaccessible_cgroups_and_empty_cpuset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "meminfo").write_text("MemTotal: 100 kB\nMemAvailable: 80 kB\n")
+    monkeypatch.setattr(os, "cpu_count", lambda: 4)
+    monkeypatch.setattr(os, "sched_getaffinity", None, raising=False)
+
+    def denied(*args: object) -> None:
+        raise PermissionError()
+
+    monkeypatch.setattr(resources, "cgroup_paths", denied)
+    assert discover_resources(tmp_path, shm_path=tmp_path / "missing") == Resources(
+        4000, 102400, 81920, None, None
+    )
+    monkeypatch.setattr(resources, "cgroup_paths", lambda *_: (True, [tmp_path]))
+    (tmp_path / "cpuset.cpus.effective").write_text("\n")
+    (tmp_path / "cpu.max").write_text("50000 100000")
+    assert discover_resources(tmp_path).cpu_millicores == 500
+
+
+def test_close_persists_draining_usage(tmp_path: Path) -> None:
+    proxy, _, _ = setup_job(tmp_path)
+    service = RuntimeService(tmp_path / "node", proxy)
+    service.wal["state"] = State.DRAINING.value
+    sampler = TelemetrySampler(F, ())
+    sampler.sample_once()
+    service._sampler = sampler
+    service.close()
+    assert json.loads(service.wal_path.read_bytes())["usage"]["sample_seq"] == 1

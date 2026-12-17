@@ -362,7 +362,10 @@ def stop_unit(unit):
             states = subprocess.run(["systemctl", "--user", "show", unit, "-p",
                 "LoadState,ActiveState", "--value"], capture_output=True, text=True, timeout=5)
             if {"inactive","failed","not-found"}.intersection(states.stdout.splitlines()):
-                if not group or not events.exists() or "populated 0" in events.read_text().splitlines():
+                try:
+                    if not group or "populated 0" in events.read_text().splitlines():
+                        return
+                except FileNotFoundError:  # --collect removed the cgroup
                     return
             time.sleep(.1)
         if delay == 5:

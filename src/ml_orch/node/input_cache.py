@@ -59,21 +59,48 @@ def _unlink(path: Path) -> None:
         and path.stat().st_nlink == 1
     ):
         path.chmod(0o600)
-    path.unlink(missing_ok=True)
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError:
+        if os.name != "nt" or path.lstat().st_nlink == 1:
+            raise
+        # Never make another owner's read-only hardlink writable.
+        path.rename(path.with_name(".quarantine-" + uuid4().hex))
 
 
-def _verify(src: BinaryIO, ref: ObjectRef, out: BinaryIO | None = None) -> None:
+def _verify(src: BinaryIO, ref: ObjectRef) -> FileMutationFence:
+    src.seek(0)
+    if os.fstat(src.fileno()).st_nlink != 1:
+        raise StorageIntegrityError("linked input")
     fence = FileMutationFence.capture_fd(src.fileno())
     digest = hashlib.sha256()
     copied = 0
     while chunk := src.read(1 << 20):
         digest.update(chunk)
         copied += len(chunk)
-        if out:
-            out.write(chunk)
     fence.assert_unchanged_fd(src.fileno())
     if copied != ref.size or digest.hexdigest() != ref.sha256:
         raise StorageIntegrityError("input digest mismatch")
+    return fence
+
+
+def _consume(
+    src: BinaryIO, fence: FileMutationFence, consume: Callable[[BinaryIO], None]
+) -> None:
+    src.seek(0)
+    consume(src)
+    fence.assert_unchanged_fd(src.fileno())
+
+
+def verify_download(
+    path: Path, ref: ObjectRef, consume: Callable[[BinaryIO], None] | None = None
+) -> None:
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise StorageIntegrityError("invalid downloaded object")
+    with path.open("rb") as src:
+        fence = _verify(src, ref)
+        if consume:
+            _consume(src, fence, consume)
 
 
 class InputCache:
@@ -157,6 +184,15 @@ class InputCache:
                 and math.isfinite(v["last_used_s"])
                 for k, v in index.items()
             ):
+                size = len(index)
+                for key in tuple(index):
+                    with suppress(OSError):
+                        path = self._path(key)
+                        if path.lstat().st_nlink != 1:
+                            index.pop(key)
+                            _unlink(path)
+                if len(index) != size:
+                    self._save(index)
                 return index
         except (
             FileNotFoundError,
@@ -169,14 +205,17 @@ class InputCache:
             pass
         index = {}
         for path in self.objects.glob("*/*"):
-            if _DIGEST.fullmatch(path.name) and path == self._path(path.name):
-                st = path.lstat()
-                if stat.S_ISREG(st.st_mode):
+            with suppress(OSError):
+                if _DIGEST.fullmatch(path.name) and path == self._path(path.name):
+                    st = path.lstat()
+                    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                        _unlink(path)
+                        continue
                     index[path.name] = {"size": st.st_size, "last_used_s": st.st_mtime}
         self._save(index)
         return index
 
-    def _hit(self, ref: ObjectRef, stage: Path) -> bool:
+    def _hit(self, ref: ObjectRef, out: BinaryIO) -> FileMutationFence | None:
         key = ref.sha256
         opened = None
         try:
@@ -185,7 +224,7 @@ class InputCache:
                     path = self._path(key)
                     index = self._load()
                     if key not in index and not path.is_symlink():
-                        return False
+                        return None
                     if not stat.S_ISREG(path.lstat().st_mode):
                         raise OSError("unsafe object")
                     flags = (
@@ -196,16 +235,22 @@ class InputCache:
                     )
                     src = files.enter_context(os.fdopen(os.open(path, flags), "rb"))
                     opened = os.fstat(src.fileno())
-                    if not stat.S_ISREG(opened.st_mode) or opened.st_size != ref.size:
+                    if (
+                        opened.st_nlink != 1
+                        or not stat.S_ISREG(opened.st_mode)
+                        or opened.st_size != ref.size
+                    ):
                         raise OSError("invalid cache object")
                     index[key]["last_used_s"] = time.time()
                     self._save(index)
-                with stage.open("xb") as out:
-                    _verify(src, ref, out)
-                return True
+                source_fence = FileMutationFence.capture_fd(src.fileno())
+                shutil.copyfileobj(src, out, 1 << 20)
+                out.flush()
+                source_fence.assert_unchanged_fd(src.fileno())
+                return _verify(out, ref)
         except (StorageIntegrityError, OSError):
-            with suppress(OSError):
-                stage.unlink(missing_ok=True)
+            out.seek(0)
+            out.truncate()
             with suppress(OSError), acquire_lock(self.lock, wait=True):
                 path = self._path(key)
                 if opened is None or os.path.samestat(path.lstat(), opened):
@@ -213,7 +258,7 @@ class InputCache:
                     index = self._load()
                     index.pop(key, None)
                     self._save(index)
-            return False
+            return None
 
     def _room(self, ref: ObjectRef, *, staged: bool) -> bool:
         index = self._load()
@@ -245,18 +290,27 @@ class InputCache:
                 if not self._room(ref, staged=False):
                     return
             with tmp.open("xb") as out, source.open("rb") as src:
+                if os.fstat(src.fileno()).st_nlink != 1:
+                    return
                 shutil.copyfileobj(src, out, 1 << 20)
                 out.flush()
+                if os.fstat(out.fileno()).st_nlink != 1:
+                    return
                 os.fsync(out.fileno())
-            if os.name == "posix":
-                tmp.chmod(0o444)
+                if hasattr(os, "fchmod"):
+                    os.fchmod(out.fileno(), 0o444)
             with acquire_lock(self.lock, wait=True):
                 if not self._room(ref, staged=True):
                     return
                 path = self._path(ref.sha256)
                 path.parent.mkdir(mode=0o700, exist_ok=True)
                 index = self._load()
+                if tmp.lstat().st_nlink != 1:
+                    return
                 os.replace(tmp, path)
+                if path.lstat().st_nlink != 1:
+                    _unlink(path)
+                    return
                 index[ref.sha256] = {"size": ref.size, "last_used_s": time.time()}
                 try:
                     self._save(index)
@@ -267,35 +321,56 @@ class InputCache:
             _unlink(tmp)
 
     def materialize(
-        self, ref: ObjectRef, dest: Path, fetch: Callable[[Path], None]
+        self,
+        ref: ObjectRef,
+        dest: Path,
+        fetch: Callable[[Path], None],
+        *,
+        consume: Callable[[BinaryIO], None] | None = None,
     ) -> None:
         if not _DIGEST.fullmatch(ref.sha256):
             raise StorageIntegrityError("invalid digest")
         stage = dest.parent / (".input-" + uuid4().hex)
         eligible = self.max_bytes > 0 and ref.size <= self.max_bytes
-        try:
-            with ExitStack() as locks:
-                if eligible and self._hit(ref, stage):
+        with ExitStack() as locks:
+            if eligible:
+                flags = (
+                    os.O_CREAT
+                    | os.O_EXCL
+                    | os.O_RDWR
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_BINARY", 0)
+                )
+                fd = os.open(stage, flags, 0o600)
+                locks.callback(stage.unlink, missing_ok=True)
+                with os.fdopen(fd, "w+b") as out:
+                    if os.fstat(fd).st_nlink != 1:
+                        raise StorageIntegrityError("linked stage")
+                    fence = self._hit(ref, out)
+                    if fence is None:
+                        try:
+                            locks.enter_context(
+                                _download_lock(self.tmp / (ref.sha256 + ".dl.lock"))
+                            )
+                        except OSError:
+                            eligible = False
+                        if eligible:
+                            fence = self._hit(ref, out)
+                    if fence and not os.path.samestat(stage.lstat(), os.fstat(fd)):
+                        raise StorageIntegrityError("replaced stage")
+                    if fence and consume:
+                        _consume(out, fence, consume)
+                        return
+                if fence:
                     os.replace(stage, dest)
                     return
-                if eligible:
-                    try:
-                        locks.enter_context(
-                            _download_lock(self.tmp / (ref.sha256 + ".dl.lock"))
-                        )
-                    except OSError:
-                        eligible = False
-                    if eligible and self._hit(ref, stage):
-                        os.replace(stage, dest)
-                        return
-                fetch(stage)
-                if not stat.S_ISREG(stage.lstat().st_mode):
-                    raise StorageIntegrityError("invalid downloaded object")
-                with stage.open("rb") as src:
-                    _verify(src, ref)
+                stage.unlink()
+            else:
+                locks.callback(stage.unlink, missing_ok=True)
+            fetch(stage)
+            verify_download(stage, ref, consume)
+            if eligible:
+                with suppress(OSError):
+                    self._install(ref, stage)
+            if not consume:
                 os.replace(stage, dest)
-                if eligible:
-                    with suppress(OSError):
-                        self._install(ref, dest)
-        finally:
-            stage.unlink(missing_ok=True)
