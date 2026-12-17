@@ -178,6 +178,7 @@ class AttemptRecord(Message):
     reserved_budget: Amount = 0
     low_util_warned: bool = False
     summary: UsageSummary | None = None
+    gpu_samples: Count = 0
 
     def require_active_on(self, lease: LeaseRecord) -> None:
         if (

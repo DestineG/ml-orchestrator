@@ -25,9 +25,9 @@ from ml_orch.contracts.errors import (
     StorageRateLimitError,
     error_from_dict,
 )
-from ml_orch.contracts.spec_policy import SemanticEvent, TrackState
+from ml_orch.contracts.spec_policy import SemanticEvent, TrackState, UsageSummary
 
-from .ledger import BudgetLedger, ControlStateStore
+from .ledger import AttemptRecord, BudgetLedger, ControlStateStore
 from .state_machines import AttemptStateMachine
 from .targets import TargetResolver
 
@@ -112,6 +112,44 @@ class ClientPool(dict[tuple[str, str], api.RuntimeServiceClient]):
     def __getitem__(self, key: tuple[str, str] | str) -> api.RuntimeServiceClient:
         # Preserve default-target lookups without duplicate entries.
         return super().__getitem__(("default", key) if isinstance(key, str) else key)
+
+
+def _peak(*values: int | None) -> int | None:
+    return max((v for v in values if v is not None), default=None)
+
+
+def _accumulate(
+    attempt: AttemptRecord, state: api.RuntimeStateResponse
+) -> AttemptRecord:
+    sample = state.telemetry
+    prev = attempt.summary or UsageSummary()
+    if (
+        sample.sample_seq is None
+        or sample.sample_seq <= prev.last_seq
+        or (
+            sample.sample_age_ms is not None
+            and sample.sample_age_ms > 15000
+            and not AttemptStateMachine.is_terminal(state.state)
+        )
+    ):
+        return attempt
+    count = attempt.gpu_samples
+    mean = prev.mean_gpu_pct
+    if sample.gpu_utilization_pct is not None:
+        count += 1
+        mean = (mean or 0.0) + (sample.gpu_utilization_pct - (mean or 0.0)) / count
+    summary = UsageSummary(
+        samples=prev.samples + 1,
+        mean_gpu_pct=mean,
+        peak_gpu_bytes=_peak(prev.peak_gpu_bytes, sample.gpu_used_bytes),
+        peak_ram_bytes=_peak(
+            prev.peak_ram_bytes, sample.memory_peak_bytes, sample.memory_current_bytes
+        ),
+        peak_cpu_millicores=_peak(prev.peak_cpu_millicores, sample.cpu_millicores),
+        oom_kills=_peak(prev.oom_kills, sample.oom_kills),
+        last_seq=sample.sample_seq,
+    )
+    return replace(attempt, summary=summary, gpu_samples=count)
 
 
 class HttpBroker:
@@ -300,18 +338,45 @@ class HttpBroker:
                     confirmed = True
                 if confirmed:
                     a = a.clear_pending_policy()
-            if (
-                confirmed
-                or observed != a.state
-                or lease.state != before.lease_state
-                or not a.start_accepted
-            ):
-                self.store.save(
-                    track=t,
-                    attempt=replace(a, state=observed, start_accepted=True),
-                    lease=lease,
+            with self.store.lock:
+                self.store.validate_operation()
+                _, current, owner = self.store.current(key)
+                current.require_active_on(owner)
+                sample = state.telemetry
+                warn = (
+                    t.spec.hardware.gpu_count > 0
+                    and state.state is A.RUNNING
+                    and not current.low_util_warned
+                    and sample.sample_age_ms is not None
+                    and sample.sample_age_ms <= 15000
+                    and sample.low_util_s is not None
+                    and sample.low_util_s >= 300
                 )
-                self.changes(before)
+                updated = replace(
+                    _accumulate(a, state),
+                    state=observed,
+                    start_accepted=True,
+                    low_util_warned=current.low_util_warned or warn,
+                )
+                if confirmed or updated != current or lease != owner:
+                    self.store.save(track=t, attempt=updated, lease=lease)
+                    if warn:
+                        self.events.append(
+                            SemanticEvent(
+                                key,
+                                E.LOW_UTILIZATION_WARNING,
+                                time.time(),
+                                f"Low GPU utilization for {sample.low_util_s} seconds",
+                                current.attempt_id,
+                                current.generation,
+                            )
+                        )
+                    if (
+                        observed != current.state
+                        or lease.state != owner.state
+                        or confirmed
+                    ):
+                        self.changes(before)
             prev = self._observed.get(cursor)
             if (
                 state.latest_object_ref

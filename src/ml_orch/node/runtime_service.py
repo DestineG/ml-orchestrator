@@ -19,6 +19,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import suppress
+from dataclasses import replace
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -87,7 +88,15 @@ from ml_orch.contracts.workload import (
 
 from .idle_guard import IdleGuard
 from .job_supervisor import acquire_lock, atomic_write, read_state
+from .resources import discover_resources, probe_gpus
 from .storage_proxy import StorageProxyCore, bind_policy
+from .telemetry import (
+    Probe,
+    TelemetrySampler,
+    counter,
+    current_group,
+    launch_oom_baseline,
+)
 
 TERMINAL = {State.SUCCEEDED, State.FAILED, State.STOPPED}
 
@@ -165,22 +174,6 @@ class RingLogBuffer:
         return pack(boundary(lo))
 
 
-def _ram() -> int:
-    if sys.platform == "win32":
-        buf = (ctypes.c_ulonglong * 8)()
-        buf[0] = ctypes.sizeof(buf)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(buf)):
-            return int(buf[2])
-    else:
-        with suppress(OSError):
-            for line in Path("/proc/meminfo").read_text().splitlines():
-                if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024
-        with suppress(ValueError, OSError):
-            return int(os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
-    return 0
-
-
 def _signature(exc: Exception) -> str:
     return truncate_error_signature(str(exc), max_bytes=256) or type(exc).__name__
 
@@ -194,35 +187,75 @@ def _boot_id() -> str:
     return str(round(time.time() - time.monotonic()))
 
 
+def _ids(visible: str | None) -> tuple[str, ...] | None:
+    if visible is None:
+        return None
+    return tuple(i.strip() for i in visible.split(",") if i.strip())
+
+
 def _gpu_probe(assigned: str | None = None) -> tuple[GPUInfo, ...]:
-    try:
-        output = subprocess.check_output(
-            [
-                "nvidia-smi",
-                "--query-gpu=index,name,memory.free",
-                "--format=csv,noheader,nounits",
-            ],
-            timeout=3,
-            text=True,
-            stderr=subprocess.DEVNULL,
-        )
-        devices = {}
-        for row in output.splitlines():
-            index, model, free = (v.strip() for v in row.split(","))
-            devices[index] = GPUInfo(index, model, int(free) * 1048576, True)
-        visible = (
-            assigned
-            if assigned is not None
-            else os.getenv("ML_ORCH_GPU_IDS", os.getenv("CUDA_VISIBLE_DEVICES"))
-        )
-        if visible is None:
-            return tuple(devices.values())
-        ids = [i.strip() for i in visible.split(",")]
-        if len(set(ids)) != len(ids) or any(i not in devices for i in ids):
-            return ()
-        return tuple(devices[i] for i in ids)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return ()
+    if assigned is None:
+        assigned = os.getenv("ML_ORCH_GPU_IDS", os.getenv("CUDA_VISIBLE_DEVICES"))
+    devices = probe_gpus(_ids(assigned))
+    return tuple(
+        GPUInfo(d.device_id, d.model, d.free_bytes, d.healthy, d.total_bytes)
+        for d in devices or ()
+        if d.free_bytes is not None
+    )
+
+
+def _pack_state(data: dict[str, Any]) -> RuntimeStateResponse:
+    # Message.__post_init__ checks the length of canonical to_json() on each attempt.
+    def pack() -> RuntimeStateResponse | None:
+        try:
+            return RuntimeStateResponse.from_dict(data)
+        except ValueError as exc:
+            if not str(exc).startswith("RuntimeStateResponse exceeds "):
+                raise
+            return None
+
+    if result := pack():
+        return result
+    data["latest_object_ref"] = None
+    if result := pack():
+        return result
+    sample: Telemetry = data["telemetry"]
+    data["telemetry"] = Telemetry(
+        sample_seq=sample.sample_seq,
+        sample_age_ms=sample.sample_age_ms,
+        low_util_s=sample.low_util_s,
+        gpu_utilization_pct=sample.gpu_utilization_pct,
+        global_step=sample.global_step,
+    )
+    if result := pack():
+        return result
+    # Search character prefixes. Escaping can change their encoded byte cost.
+    signature = data["error_signature"] or ""
+    lo, hi = 1, len(signature)
+    best = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        data["error_signature"] = signature[:mid].rstrip()
+        if result := pack():
+            best = result
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best:
+        return best
+    data["error_signature"] = None
+    if result := pack():
+        return result
+    for key in (
+        "latest_manifest_id",
+        "latest_manifest_sha256",
+        "last_committed_checkpoint_age_s",
+    ):
+        data[key] = None
+    if result := pack():
+        return result
+    data["telemetry"] = Telemetry()
+    return RuntimeStateResponse.from_dict(data)
 
 
 def _isolation() -> IsolationMode:
@@ -265,6 +298,8 @@ class RuntimeService:
         poll_interval_s: float = 0.1,
         supports_self_release: bool = False,
         gpu_probe: Callable[[], tuple[GPUInfo, ...]] | None = None,
+        telemetry_probe: Probe = probe_gpus,
+        telemetry_interval_s: float = 5.0,
         isolation_mode: IsolationMode | None = None,
         on_terminal: Callable[[State], None] | None = None,
         idle_guard: IdleGuard | None = None,
@@ -313,6 +348,9 @@ class RuntimeService:
             else os.getenv("ML_ORCH_GPU_IDS", os.getenv("CUDA_VISIBLE_DEVICES"))
         )
         self.gpu_probe = gpu_probe or partial(_gpu_probe, self.visible)
+        self._sampler: TelemetrySampler | None = None
+        self._telemetry_probe = telemetry_probe
+        self._telemetry_interval = telemetry_interval_s
         mode = os.getenv("ML_ORCH_ISOLATION_MODE")
         self.isolation = isolation_mode or (
             IsolationMode(mode) if mode else _isolation()
@@ -377,9 +415,31 @@ class RuntimeService:
                                     math.nextafter(hard, 0),
                                 ),
                             )
+                    if self.state == State.RUNNING:
+                        self._start_sampling()
                     self._start_runner()
 
+    def _start_sampling(self) -> None:
+        group = self.wal.get("resource_group")
+        self._sampler = TelemetrySampler(
+            self.body.fence,
+            _ids(self.visible),
+            gpu_count=self.body.spec.hardware.gpu_count,
+            workload_pid=self.wal.get("workload_pid"),
+            group=Path(group) if group else None,
+            oom_baseline=self.wal.get("oom_baseline"),
+            interval_s=self._telemetry_interval,
+            probe_fn=self._telemetry_probe,
+            # A new runtime on the same boot must exceed the controller's durable last_seq.
+            initial_seq=time.monotonic_ns(),
+            previous=Telemetry.from_dict(self.wal.get("usage", {})),
+        )
+        self._sampler.start()
+
     def _bind(self) -> None:
+        if self._sampler:
+            self._sampler.stop()
+            self._sampler = None
         self.body = StartJobBody.from_dict(self.wal["body"])
         self._check_binding(self.body)
         self._attached = time.monotonic()
@@ -398,6 +458,11 @@ class RuntimeService:
         return State(self.wal["state"])
 
     def _save(self, **changes: Any) -> None:
+        if self._sampler and changes.get("state") in TERMINAL | {State.UNKNOWN}:
+            self._sampler.stop(timeout_s=0)
+            changes["usage"] = self._sampler.snapshot(
+                time.monotonic(), terminal=True
+            ).to_dict()
         updated = {**self.wal, **changes}
         try:
             atomic_write(self.wal_path, canonical_json(updated))
@@ -429,13 +494,25 @@ class RuntimeService:
         self._thread.start()
 
     def close(self) -> None:
+        if self._closed.is_set():
+            return
         self._closed.set()
         if self._thread:
             self._thread.join()
+        if self._sampler:
+            self._sampler.stop(timeout_s=2.1)
+            if self.state == State.RUNNING:
+                # Optional telemetry must never trigger _save's disk-full stop.
+                usage = self._sampler.snapshot(time.monotonic(), terminal=True)
+                with suppress(OSError):
+                    atomic_write(
+                        self.wal_path,
+                        canonical_json({**self.wal, "usage": usage.to_dict()}),
+                    )
         self._owner.close()
 
     def healthz(self) -> HealthzResponse:
-        shm = Path("/dev/shm")
+        resources = discover_resources()
         ready, remaining = (
             self.idle_guard.status() if self.idle_guard else (False, None)
         )
@@ -444,9 +521,9 @@ class RuntimeService:
             self.isolation,
             TrustLevel.L0,
             self.ready,
-            shutil.disk_usage(shm).free if shm.exists() else 0,
+            resources.shm_free_bytes or 0,
             shutil.disk_usage(self.root).free,
-            _ram(),
+            resources.ram_available_bytes or 0,
             time.time(),
             self.release,
             PROTOCOL_VERSION,
@@ -455,6 +532,9 @@ class RuntimeService:
             self.handoff_token,
             ready,
             remaining,
+            resources.cpu_millicores,
+            resources.ram_limit_bytes,
+            resources.shm_total_bytes,
         )
 
     def _current(self, fence: GenerationFence) -> None:
@@ -663,6 +743,17 @@ class RuntimeService:
             self._current(query.to_fence())
             w = self.wal
             now = time.monotonic()
+            step = counter(w.get("step"))
+            if self._sampler:
+                sample = self._sampler.snapshot(
+                    now, global_step=step, terminal=self.state in TERMINAL
+                )
+                if self.state != State.RUNNING:
+                    sample = replace(sample, low_util_s=None)
+            else:
+                sample = replace(
+                    Telemetry.from_dict(w.get("usage", {})), global_step=step
+                )
             data = {
                 "fence": self.body.fence,
                 "state": self.state,
@@ -678,26 +769,15 @@ class RuntimeService:
                 "latest_object_ref": w.get("anchor"),
                 "latest_manifest_id": w.get("manifest_id"),
                 "latest_manifest_sha256": w.get("manifest_hash"),
-                "telemetry": Telemetry(global_step=w.get("step")),
+                "telemetry": sample,
                 "error_signature": truncate_error_signature(
-                    w.get("error") or "", max_bytes=256
+                    (w.get("error") or "")[:256], max_bytes=1024
                 ),
                 "exit_code": w.get("exit_code"),
                 "exit_signal": w.get("exit_signal"),
                 "stopped_before_launch": w.get("early", False),
             }
-            for optional in (
-                "telemetry",
-                "latest_object_ref",
-                "error_signature",
-                "latest_manifest_id",
-                "latest_manifest_sha256",
-            ):
-                try:
-                    return RuntimeStateResponse.from_dict(data)
-                except ValueError:
-                    data.pop(optional, None)
-            return RuntimeStateResponse.from_dict(data)
+            return _pack_state(data)
 
     def _prepare(self) -> None:
         b = self.body
@@ -776,6 +856,27 @@ class RuntimeService:
         }
         if self.visible is not None:
             env["CUDA_VISIBLE_DEVICES"] = self.visible
+        resources = discover_resources()
+        ids = _ids(self.visible)
+        devices: tuple[GPUInfo, ...] = ()
+        if ids != () and b.spec.hardware.gpu_count:
+            with suppress(OSError, ValueError, subprocess.SubprocessError):
+                devices = self.gpu_probe()
+        complete = (
+            bool(devices)
+            and len(devices)
+            == (len(ids) if ids is not None else b.spec.hardware.gpu_count)
+            and all(d.healthy for d in devices)
+        )
+        totals = [
+            d.total_memory_bytes for d in devices if d.total_memory_bytes is not None
+        ]
+        group = current_group()
+        baseline = (
+            launch_oom_baseline(group)
+            if self.isolation == IsolationMode.CGROUP_V2
+            else None
+        )
         env.update(
             WorkloadEnv(
                 str(root / "out"),
@@ -788,6 +889,19 @@ class RuntimeService:
                 f.generation,
                 b.spec.compute_spec_sha256(),
                 str(root / "out" / "result.json"),
+                cpu_millicores=resources.cpu_millicores,
+                ram_limit_bytes=resources.ram_limit_bytes,
+                ram_available_bytes=resources.ram_available_bytes,
+                gpu_count=len(devices)
+                if complete
+                else (0 if ids == () or not b.spec.hardware.gpu_count else None),
+                gpu_vram_total_bytes=min(totals)
+                if complete and len(totals) == len(devices)
+                else None,
+                gpu_vram_free_bytes=min(d.free_memory_bytes for d in devices)
+                if complete
+                else None,
+                shm_free_bytes=resources.shm_free_bytes,
             ).to_env()
         )
         env.update(
@@ -824,7 +938,13 @@ class RuntimeService:
             ):
                 self._save(early_pending=True)
                 return
-            self._save(state=State.STARTING, launched=True, failure_since=None)
+            self._save(
+                state=State.STARTING,
+                launched=True,
+                failure_since=None,
+                resource_group=str(group) if group else None,
+                oom_baseline=baseline,
+            )
             self._launch()
 
     def _launch(self) -> None:
@@ -1300,7 +1420,9 @@ class RuntimeService:
                     self._save(
                         state=State.RUNNING,
                         pid=self.wal.get("pid", snap.supervisor_pid),
+                        workload_pid=snap.workload_pid,
                     )
+                    self._start_sampling()
             self._observe()
 
     def _run(self) -> None:
@@ -1312,6 +1434,15 @@ class RuntimeService:
             except _ControlDiskFull:
                 self._emergency_stop()
             if self.state in TERMINAL or self.state == State.UNKNOWN:
+                # Join outside the service lock. A rebind may already own a new sampler.
+                with self._lock:
+                    sampler = (
+                        self._sampler
+                        if self._thread is threading.current_thread()
+                        else None
+                    )
+                if sampler:
+                    sampler.stop(timeout_s=2.1)
                 return
             self._closed.wait(self.poll)
 
