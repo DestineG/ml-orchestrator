@@ -226,15 +226,27 @@ class LocalControlService(ControlService):
 
     def reconcile_all(self) -> list[TrackState]:
         with self.store.lock:
+            d = self.store.data
             keys = [
                 key
-                for key in self.store.data.tracks
+                for key in d.tracks
                 if self.store.current(key)[2].state is not L.RELEASED
+            ]
+            referenced = {a.request_id for a in d.attempts.values()}
+            orphans = [
+                req_id
+                for req_id, lease in d.leases.items()
+                if req_id not in referenced and lease.state is L.RELEASE_PENDING
             ]
         states = []
         for key in keys:
             try:
                 states.append(self.reconcile_track(key))
+            except TargetUnavailableError:
+                continue
+        for req_id in orphans:
+            try:
+                self.reconciler.release(req_id)
             except TargetUnavailableError:
                 continue
         return states
@@ -425,26 +437,24 @@ class LocalControlService(ControlService):
                 try:
                     self.store.save(lease=l)
                 except GenerationConflictError:
-                    released = False
+                    orphan_id = f"orphan-{uuid4().hex}"
+                    with self.store.lock:
+                        d = self.store.data
+                        orphan = LeaseRecord(
+                            request_id=orphan_id,
+                            initial_reservation=l.initial_reservation,
+                            estimated_rate_per_hour=l.estimated_rate_per_hour,
+                            state=L.RELEASE_PENDING,
+                            descriptor=desc,
+                            acquire_sent=True,
+                            target_id=t.target_id,
+                            billing_scope=l.billing_scope,
+                        )
+                        self.store.commit(
+                            replace(d, leases={**d.leases, orphan_id: orphan})
+                        )
                     with suppress(OSError, MlOrchError, RuntimeError):
-                        released = bool(target.provider.release(desc.lease_id))
-                    if not released:
-                        with self.store.lock:
-                            d = self.store.data
-                            orphan_id = f"orphan-{uuid4().hex}"
-                            orphan = LeaseRecord(
-                                request_id=orphan_id,
-                                initial_reservation=l.initial_reservation,
-                                estimated_rate_per_hour=l.estimated_rate_per_hour,
-                                state=L.RELEASE_PENDING,
-                                descriptor=desc,
-                                acquire_sent=True,
-                                target_id=t.target_id,
-                                billing_scope=l.billing_scope,
-                            )
-                            self.store.commit(
-                                replace(d, leases={**d.leases, orphan_id: orphan})
-                            )
+                        self.reconciler.release(orphan_id)
                     raise
             self.broker.changes(before)
             before = self.store.state(key)
