@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable
-from itertools import count
+from dataclasses import replace
+from itertools import count, islice
 
 from ml_orch.contracts.compute import (
     AllocationCapabilities,
@@ -87,18 +88,31 @@ class MockComputeProvider(ComputeProvider):
 
     def acquire(self, request_id: str, hw_req: HardwareRequirement) -> LeaseDescriptor:
         self.acquire_calls.append(request_id)
+        if (
+            hw_req.requires_cgroup_v2_isolation
+            and not self._caps.supports_cgroup_v2_isolation
+        ):
+            raise UnsupportedCapabilityError()
         if self._caps.allocation.supports_idempotent_allocate:
             for lease in self._leases.values():
                 if lease.request_id == request_id:
                     return lease
         key = f"lease-{next(self._ids)}"
         duration = self._caps.max_session_s
+        occupied: set[str] = set()
+        if self._caps.resource_ownership is ResourceOwnership.SHARED_RESERVED:
+            occupied = {
+                gpu
+                for existing in (*self._leases.values(), *self.unattributed_leases)
+                for gpu in existing.gpu_ids
+            }
+        free = (str(i) for i in count() if str(i) not in occupied)
         lease = LeaseDescriptor(
             key,
             request_id,
             self._caps.provider_name,
             self._caps.resource_ownership,
-            tuple(str(i) for i in range(hw_req.gpu_count)),
+            tuple(islice(free, hw_req.gpu_count)),
             time.time() + duration if duration else None,
         )
         self._leases[key] = lease
@@ -117,14 +131,17 @@ class MockComputeProvider(ComputeProvider):
             return LeaseInspection(lease_id, state.ABSENT, time.time())
         reason = self._unhealthy.get(lease_id)
         hw = self._hardware.get(lease_id, HardwareRequirement())
+        descriptor = self._leases.get(lease_id) or next(
+            l for l in self.unattributed_leases if l.lease_id == lease_id
+        )
         gpus = tuple(
             GPUInfo(
-                str(i),
+                device,
                 hw.gpu_model or "mock",
                 max(hw.min_gpu_memory_bytes, 16 << 30),
                 not reason,
             )
-            for i in range(hw.gpu_count)
+            for device in descriptor.gpu_ids
         )
         return LeaseInspection(
             lease_id,
@@ -141,9 +158,18 @@ class MockComputeProvider(ComputeProvider):
                 self._hidden[key] -= 1
             else:
                 visible.append(lease)
+        if not self._caps.allocation.supports_lookup_by_request_id:
+            return [replace(item, request_id=None) for item in visible]
         return visible
 
     def reconcile(self, request_id: str) -> LeaseDescriptor | None:
+        if not self._caps.allocation.supports_lookup_by_request_id:
+            if (
+                self.active_assignments
+                or not self._caps.allocation.supports_authoritative_absence
+            ):
+                raise AllocationAmbiguousError(request_id)
+            return None
         matches = [lease for lease in self.list() if lease.request_id == request_id]
         total = sum(lease.request_id == request_id for lease in self._leases.values())
         if len(matches) == total == 1:

@@ -8,7 +8,7 @@ from ml_orch.contracts.enums import LeaseState as L
 
 class LeaseStateMachine:
     edges: ClassVar[dict[L, set[L]]] = {
-        L.ALLOCATING: {L.BOOTSTRAPPING, L.ALLOCATION_UNKNOWN},
+        L.ALLOCATING: {L.BOOTSTRAPPING, L.ALLOCATION_UNKNOWN, L.RELEASE_PENDING},
         L.ALLOCATION_UNKNOWN: {L.BOOTSTRAPPING, L.ALLOCATING, L.RELEASE_PENDING},
         L.BOOTSTRAPPING: {L.IDLE, L.RELEASE_PENDING},
         L.IDLE: {L.OCCUPIED, L.RELEASE_PENDING},
@@ -30,7 +30,7 @@ class LeaseStateMachine:
 
 class AttemptStateMachine:
     edges: ClassVar[dict[A, set[A]]] = {
-        A.PENDING: {A.PREPARING},
+        A.PENDING: {A.PREPARING, A.FAILED},
         A.PREPARING: {A.STARTING, A.STOPPED, A.FAILED},
         A.STARTING: {A.RUNNING, A.DRAINING, A.FAILED, A.UNKNOWN},
         A.RUNNING: {A.DRAINING, A.UNKNOWN, A.SUCCEEDED, A.STOPPED, A.FAILED},

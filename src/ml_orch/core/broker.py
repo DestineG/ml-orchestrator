@@ -9,7 +9,7 @@ from http.client import HTTPException
 from typing import TypeVar
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 from ml_orch.contracts import Message
 from ml_orch.contracts import runtime_api as api
@@ -20,6 +20,7 @@ from ml_orch.contracts.enums import LeaseState as L
 from ml_orch.contracts.errors import (
     ErrorResponse,
     GenerationConflictError,
+    MlOrchError,
     StorageAuthExpiredError,
     StorageRateLimitError,
     error_from_dict,
@@ -58,7 +59,9 @@ class HttpRuntimeClient(api.RuntimeServiceClient):
             data = request.body.to_json()
         req = Request(self.base_url + path, data, headers, method=method)
         try:
-            with urlopen(req, timeout=self.timeout_s) as reply:
+            with build_opener(ProxyHandler({})).open(
+                req, timeout=self.timeout_s
+            ) as reply:
                 raw = reply.read(api.MAX_HTTP_PAYLOAD_BYTES + 1)
         except HTTPError as exc:
             with exc:
@@ -67,6 +70,10 @@ class HttpRuntimeClient(api.RuntimeServiceClient):
                         exc.read(api.MAX_HTTP_PAYLOAD_BYTES + 1)
                     )
                 except ValueError:
+                    if 400 <= exc.code < 500:
+                        rejection = MlOrchError(f"HTTP {exc.code}")
+                        rejection.http_status = exc.code
+                        raise rejection from exc
                     raise ConnectionError(f"unexpected HTTP {exc.code}") from exc
                 raise error_from_dict(error.to_dict()) from exc
         return response.from_json(raw)
@@ -128,8 +135,8 @@ class HttpBroker:
     def changes(self, before: TrackState) -> None:
         key = before.track_id
         after = self.store.state(key)
-        if before.lease_state != after.lease_state:
-            self.emit(key, E.LEASE_STATE_CHANGED, str(after.lease_state))
+        if before.lease_state != after.lease_state and after.lease_state:
+            self.emit(key, E.LEASE_STATE_CHANGED, after.lease_state.value)
         if before.attempt_state != after.attempt_state:
             self.emit(key, E.ATTEMPT_STATE_CHANGED, after.attempt_state.value)
             if after.attempt_state is A.FROZEN_CONFLICT:
@@ -161,8 +168,16 @@ class HttpBroker:
                         )
                         self.clients[lease_id] = self.client_factory(url)
                     return operation(self.clients[lease_id])
-                except (OSError, HTTPException, RuntimeError) as exc:
-                    if isinstance(exc, RuntimeError) and "429" not in str(exc):
+                except Exception as exc:
+                    if force:
+                        try:
+                            self.disconnect(lease_id)
+                        except (OSError, MlOrchError, RuntimeError):
+                            pass
+                    if not (
+                        isinstance(exc, (OSError, HTTPException))
+                        or (isinstance(exc, RuntimeError) and "429" in str(exc))
+                    ):
                         raise
                     self.clients.pop(lease_id, None)
                     if force:
@@ -193,10 +208,17 @@ class HttpBroker:
             query = api.StateQuery(lease_id, a.attempt_id, a.generation)
             try:
                 state = self.call(lease_id, lambda c: c.get_state(query))
-            except (StorageAuthExpiredError, StorageRateLimitError) as exc:
-                self.emit(key, E.STORAGE_WARNING, str(exc))
-                return None
-            except OSError:
+            except GenerationConflictError:
+                raise
+            except (
+                OSError,
+                MlOrchError,
+                RuntimeError,
+                ValueError,
+                HTTPException,
+            ) as exc:
+                if isinstance(exc, (StorageAuthExpiredError, StorageRateLimitError)):
+                    self.emit(key, E.STORAGE_WARNING, str(exc))
                 if (
                     self.clock() - seen >= t.policy.heartbeat_timeout_s
                     and lease.state is L.OCCUPIED
@@ -250,13 +272,21 @@ class HttpBroker:
                 self.emit(key, E.STORAGE_WARNING, state.error_signature)
             self._observed[fence] = state
             if log_offset is not None:
+                previous = self.logs.get(lease_id) if prev else None
                 logs = api.LogsQuery(
-                    lease_id, a.attempt_id, a.generation, log_offset, 65536
+                    lease_id,
+                    a.attempt_id,
+                    a.generation,
+                    log_offset,
+                    65536,
+                    previous.stream_id if previous else None,
                 )
                 try:
                     self.logs[lease_id] = self.call(
                         lease_id, lambda c: c.get_logs(logs)
                     )
-                except OSError:
+                except GenerationConflictError:
+                    raise
+                except (OSError, MlOrchError, RuntimeError, ValueError):
                     pass  # Optional logs do not invalidate a successful heartbeat.
             return state

@@ -1,4 +1,5 @@
-from concurrent.futures import ThreadPoolExecutor
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
@@ -104,3 +105,54 @@ def test_shared_free_and_tunnels(tmp_path: Path) -> None:
     p.release(key)
     assert p.inspect(key).state is ProviderInstanceState.ABSENT
     assert p.get_billing().rate_per_hour == 0
+
+
+def _try_reserve(path: Path, key: str, barrier: Barrier) -> bool:
+    ledger = BudgetLedger(ControlStateStore(path))
+    barrier.wait(timeout=30)
+    try:
+        ledger.reserve(key, 5)
+    except BudgetExceededError:
+        return False
+    return True
+
+
+def test_process_admission_serialized(tmp_path: Path) -> None:
+    ledger = BudgetLedger(ControlStateStore(tmp_path))
+    ledger.update_account(MockComputeProvider(balance=5).get_billing())
+    ctx = multiprocessing.get_context("spawn")
+    with (
+        ctx.Manager() as manager,
+        ProcessPoolExecutor(max_workers=2, mp_context=ctx) as pool,
+    ):
+        barrier = manager.Barrier(2)
+        futures = [
+            pool.submit(_try_reserve, tmp_path, key, barrier) for key in ("a", "b")
+        ]
+        assert sum(job.result(timeout=60) for job in futures) == 1
+    assert ledger.available == 0
+    assert len(ControlStateStore(tmp_path).data.leases) == 1
+    assert not list(tmp_path.glob("control.*.tmp"))
+
+
+def test_billing_distribution_and_excess(tmp_path: Path) -> None:
+    ledger = BudgetLedger(ControlStateStore(tmp_path))
+    initial = MockComputeProvider(balance=20).get_billing()
+    ledger.update_account(initial)
+    for key in ("a", "b", "closed"):
+        lease = ledger.reserve(key, 5)
+        if key == "closed":
+            ledger.store.save(
+                lease=lease.transition(L.RELEASE_PENDING).transition(L.RELEASED)
+            )
+    snapshot = replace(initial, balance=8, observed_at_s=initial.observed_at_s + 1)
+    ledger.update_account(snapshot)
+    recovered = BudgetLedger(ControlStateStore(tmp_path))
+    recovered.update_account(replace(snapshot, balance=0))
+    recovered.update_account(initial)
+    d = recovered.store.data
+    assert d.billing == snapshot and d.last_account_balance == 8
+    assert d.last_billing_observed_at_s == snapshot.observed_at_s
+    assert d.unattributed_cu == 2
+    assert d.leases["closed"].billed_since_reserve == 0
+    assert d.leases["a"].billed_since_reserve == d.leases["b"].billed_since_reserve == 5

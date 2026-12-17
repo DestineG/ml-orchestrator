@@ -1,6 +1,7 @@
 """Run against an isolated account with immediately visible inventory."""
 
 from collections.abc import Callable
+from dataclasses import replace
 from uuid import uuid4
 
 import pytest
@@ -29,7 +30,7 @@ def run_compute_provider_contract(
     port: int = 8080,
 ) -> None:
     hardware = hardware or HardwareRequirement()
-    bootstrap = bootstrap or NodeBootstrapConfig(("python", "-V"))
+    bootstrap = bootstrap or NodeBootstrapConfig(("python3", "-V"))
     provider = factory()
     caps = provider.capabilities()
     limit = caps.max_concurrent_tunnels_per_lease
@@ -39,15 +40,31 @@ def run_compute_provider_contract(
     request = uuid4().hex
     rate = provider.estimate_rate_per_hour(hardware)
     assert rate >= 0
+    if not caps.supports_cgroup_v2_isolation:
+        with pytest.raises(UnsupportedCapabilityError):
+            unexpected = provider.acquire(
+                uuid4().hex, replace(hardware, requires_cgroup_v2_isolation=True)
+            )
+            provider.release(unexpected.lease_id)
     lease = provider.acquire(request, hardware)
     key = lease.lease_id
     try:
         assert lease.provider_name == caps.provider_name
         assert lease.resource_ownership == caps.resource_ownership
-        assert lease.request_id == request
-        assert provider.inspect(key).state is ProviderInstanceState.RUNNING
-        assert lease in provider.list()
-        assert provider.reconcile(request) == lease
+        inspection = provider.inspect(key)
+        assert inspection.state is ProviderInstanceState.RUNNING
+        if hardware.gpu_count:
+            assert (
+                len({gpu.device_id for gpu in inspection.gpu_info})
+                >= hardware.gpu_count
+            )
+        listed = [item for item in provider.list() if item.lease_id == key]
+        assert len(listed) == 1
+        if caps.allocation.supports_lookup_by_request_id:
+            assert listed[0].request_id == lease.request_id == request
+            assert provider.reconcile(request) == lease
+        if caps.allocation.supports_idempotent_allocate:
+            assert provider.acquire(request, hardware) == lease
         billing = provider.get_billing()
         if caps.billing_unit is BillingUnit.NONE:
             assert rate == 0
@@ -72,13 +89,32 @@ def run_compute_provider_contract(
                 provider.disconnect(key)
             assert provider.connect(key, port)
             provider.disconnect(key)
+            provider.disconnect(key)
         else:
             with pytest.raises(UnsupportedCapabilityError):
                 provider.connect(key, port)
+        if caps.resource_ownership is ResourceOwnership.SHARED_RESERVED:
+            other = provider.acquire(uuid4().hex, hardware)
+            try:
+                assert other.lease_id != key
+                if hardware.gpu_count:
+                    assert lease.gpu_ids and other.gpu_ids
+                    assert set(lease.gpu_ids).isdisjoint(other.gpu_ids)
+                assert provider.release(key)
+                assert (
+                    provider.inspect(other.lease_id).state
+                    is ProviderInstanceState.RUNNING
+                )
+                assert any(item.lease_id == other.lease_id for item in provider.list())
+            finally:
+                assert provider.release(other.lease_id)
     finally:
         assert provider.release(key)
+    assert provider.release(key)
     assert provider.inspect(key).state is ProviderInstanceState.ABSENT
     assert all(item.lease_id != key for item in provider.list())
+    if not caps.allocation.supports_lookup_by_request_id:
+        return
     missing = uuid4().hex
     if caps.allocation.supports_authoritative_absence:
         assert provider.reconcile(missing) is None

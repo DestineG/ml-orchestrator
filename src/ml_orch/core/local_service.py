@@ -28,6 +28,7 @@ from ml_orch.contracts.errors import (
     PolicyFrozenError,
     PolicyRevConflictError,
     StorageIntegrityError,
+    UnsupportedCapabilityError,
 )
 from ml_orch.contracts.spec_policy import (
     ControlService,
@@ -76,7 +77,7 @@ class LocalControlService(ControlService):
         self.input_resolver = input_resolver
         self._inputs: dict[str, Inputs] = {}
         self.bootstrap_config = bootstrap_config or NodeBootstrapConfig(
-            ("python", "-m", "ml_orch.node.runtime_service")
+            ("python3", "-m", "ml_orch.node.runtime_service")
         )
         self.drain_timeout_s = drain_timeout_s
 
@@ -110,7 +111,12 @@ class LocalControlService(ControlService):
         if unit is B.NONE:
             return 0.0
         cap = policy.max_cu if unit is B.CU else policy.max_usd
-        return cap if cap is not None else rate * policy.hard_deadline_s / 3600
+        required = rate * (policy.hard_deadline_s / 3600.0)
+        if cap is None:
+            return required
+        if cap <= 0 or cap < required:
+            raise BudgetExceededError("budget cannot fund the hard deadline")
+        return cap
 
     def submit_experiment(
         self, spec: ExperimentSpec, policy: ExperimentPolicy
@@ -147,6 +153,12 @@ class LocalControlService(ControlService):
         for ref in (t.code_ref, *t.dataset_refs, t.initial_weights_ref):
             if ref and self.storage.head(ref.object_id) != ref:
                 raise StorageIntegrityError(ref.object_id)
+        caps = self.provider.capabilities()
+        if not caps.supports_port_forward or (
+            t.spec.hardware.requires_cgroup_v2_isolation
+            and not caps.supports_cgroup_v2_isolation
+        ):
+            raise UnsupportedCapabilityError()
         rate = self.provider.estimate_rate_per_hour(t.spec.hardware)
         self._refresh()
         self.ledger.reserve(
@@ -181,6 +193,8 @@ class LocalControlService(ControlService):
     def _launch(self, key: str) -> TrackState:
         t, a, l = self.store.current(key)
         before = self.store.state(key)
+        if a.state is A.FROZEN_CONFLICT:
+            raise GenerationConflictError("frozen attempt")
         if l.state is L.ALLOCATING:
             if l.acquire_sent:
                 # A crash after intent publication may have lost the reply.
@@ -193,6 +207,17 @@ class LocalControlService(ControlService):
                 desc = self.provider.acquire(l.request_id, t.spec.hardware)
                 if desc.request_id != l.request_id:
                     raise GenerationConflictError()
+            except (
+                UnsupportedCapabilityError,
+                HardwareIncompatibleError,
+                BudgetExceededError,
+            ) as exc:
+                self.store.save(
+                    lease=l.transition(L.RELEASE_PENDING).transition(L.RELEASED),
+                    attempt=replace(a, state=A.FAILED, error_signature=str(exc)),
+                )
+                self.broker.changes(before)
+                raise
             except (OSError, MlOrchError, RuntimeError, ValueError):
                 self.store.save(lease=l.transition(L.ALLOCATION_UNKNOWN))
                 self.broker.changes(before)
@@ -204,7 +229,23 @@ class LocalControlService(ControlService):
         fence = a.fence(l)
         if l.state is L.BOOTSTRAPPING:
             try:
-                self.provider.bootstrap(fence.lease_id, self.bootstrap_config)
+                assert l.descriptor
+                env = dict(self.bootstrap_config.env)
+                env.update(
+                    ML_ORCH_LEASE_ID=fence.lease_id,
+                    ML_ORCH_ATTEMPT_ID=a.attempt_id,
+                    ML_ORCH_GENERATION=str(a.generation),
+                    ML_ORCH_TRACK_ID=key,
+                )
+                if l.descriptor.gpu_ids:
+                    env["ML_ORCH_GPU_IDS"] = env["CUDA_VISIBLE_DEVICES"] = ",".join(
+                        l.descriptor.gpu_ids
+                    )
+                if l.descriptor.expires_at_s is not None:
+                    env["ML_ORCH_LEASE_EXPIRES_AT_S"] = str(l.descriptor.expires_at_s)
+                self.provider.bootstrap(
+                    fence.lease_id, replace(self.bootstrap_config, env=env)
+                )
                 health = self.broker.call(fence.lease_id, lambda c: c.healthz())
                 self._check(health, t.spec.hardware)
             except Exception as exc:
@@ -256,9 +297,14 @@ class LocalControlService(ControlService):
         self.broker.changes(before)
         return self.store.state(key)
 
+    def abandon_allocation(self, track_id: str) -> TrackState:
+        return self.reconciler.abandon_allocation(track_id)
+
     def reconcile_track(self, track_id: str) -> TrackState:
         with self.store.lock:
             _, a, l = self.store.current(track_id)
+            if a.state is A.FROZEN_CONFLICT:
+                return self.reconciler.reconcile_track(track_id)
             if l.state is L.ALLOCATION_UNKNOWN:
                 self.reconciler.reconcile_track(track_id)
                 _t, a, l = self.store.current(track_id)
@@ -337,6 +383,7 @@ class LocalControlService(ControlService):
             if not a.pending_policy:
                 if amount > old:
                     self._refresh()
+                    l = self.store.data.leases[a.request_id]
                     if self.ledger.available < amount - old:
                         self.broker.emit(
                             track_id,
@@ -354,7 +401,7 @@ class LocalControlService(ControlService):
                 reply.fence.require_current(fence)
                 if reply.policy_rev != policy.policy_rev:
                     raise PolicyRevConflictError()
-            except PolicyFrozenError:
+            except MlOrchError:
                 self.store.save(
                     attempt=replace(a, pending_policy=None),
                     lease=replace(l, initial_reservation=old),
@@ -401,16 +448,18 @@ class LocalControlService(ControlService):
                 a.state
             ):
                 raise GenerationConflictError("active or frozen attempt")
-            if self.reconciler.check_conflict(track_id):
-                raise GenerationConflictError("conflicting terminal manifests")
-            if not t.resume_anchor and not allow_restart_from_scratch:
-                raise ValueError("no verified resume anchor")
-            if t.resume_anchor:
-                verify(self.storage, t.resume_anchor)
             if l.state is L.RELEASE_PENDING:
                 l = self.reconciler.release(l.request_id)
             if l.state is not L.RELEASED:
                 raise GenerationConflictError("release unconfirmed")
+            if self.reconciler.check_conflict(track_id):
+                raise GenerationConflictError("conflicting terminal manifests")
+            self.reconciler.recheck_lost(track_id)
+            t, _, _ = self.store.current(track_id)
+            if not t.resume_anchor and not allow_restart_from_scratch:
+                raise ValueError("no verified resume anchor")
+            if t.resume_anchor:
+                verify(self.storage, t.resume_anchor)
             return self._begin(
                 replace(t, attempt_id=uuid4().hex, latest_manifest_ref=None, result=())
             )

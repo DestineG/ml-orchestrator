@@ -1,12 +1,20 @@
-"""Single-writer control journal. Each atomic image includes all outstanding intents."""
+"""OS-locked control journal. Each atomic image includes all outstanding intents."""
 
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+import sys
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from threading import RLock
+from threading import RLock, get_ident
+from uuid import uuid4
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 from ml_orch.contracts import Amount, Message, Name, Positive
 from ml_orch.contracts.compute import BillingSnapshot, LeaseDescriptor
@@ -89,31 +97,71 @@ class Journal(Message):
     leases: Mapping[str, LeaseRecord] = field(default_factory=dict)
     generations: Mapping[str, int] = field(default_factory=dict)
     billing: BillingSnapshot | None = None
+    last_billing_observed_at_s: Amount | None = None
+    last_account_balance: float | None = None
     safety_buffer: Amount = 0
     unattributed_cu: Amount = 0
 
 
 class ControlStateStore:
-    """One instance per state directory. Publish in memory only after durable replace."""
+    """Serialize writers across instances and processes. Publish in memory only after durable replace."""
 
     def __init__(self, state_dir: str | Path) -> None:
-        self.lock = RLock()
+        self._mutex = RLock()
+        self._locked = False
         self.path = Path(state_dir) / "control.wal"
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.data = (
+        self.data = self._load()
+
+    def _load(self) -> Journal:
+        return (
             Journal.from_json(self.path.read_bytes())
             if self.path.exists()
             else Journal()
         )
 
+    @property
+    @contextmanager
+    def lock(self) -> Iterator[None]:
+        """Nested operations share one snapshot and one OS lock."""
+        with self._mutex:
+            if self._locked:
+                yield
+                return
+            with self.path.with_suffix(".lock").open("a+b") as handle:
+                handle.seek(0)
+                if sys.platform == "win32":
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                else:
+                    fcntl.flock(handle, fcntl.LOCK_EX)
+                try:
+                    self.data = self._load()
+                    self._locked = True
+                    yield
+                finally:
+                    self._locked = False
+                    if sys.platform == "win32":
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(handle, fcntl.LOCK_UN)
+
     def commit(self, image: Journal) -> None:
+        with self._mutex:
+            if not self._locked:
+                raise RuntimeError("commit requires a locked transaction")
+            self._publish(image)
+
+    def _publish(self, image: Journal) -> None:
         # Callers hold lock across read, validation and write.
-        tmp = self.path.with_suffix(".tmp")
-        with tmp.open("wb") as file:
-            file.write(image.to_json())
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(tmp, self.path)
+        tmp = self.path.with_suffix(f".{os.getpid()}.{get_ident()}.{uuid4().hex}.tmp")
+        try:
+            with tmp.open("xb") as file:
+                file.write(image.to_json())
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(tmp, self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
         self.data = image
         if os.name == "posix":
             fd = os.open(self.path.parent, os.O_RDONLY)
@@ -140,7 +188,8 @@ class ControlStateStore:
             self.commit(d)
 
     def current(self, track_id: str) -> tuple[TrackRecord, AttemptRecord, LeaseRecord]:
-        d = self.data
+        with self.lock:
+            d = self.data
         t = d.tracks[track_id]
         a = d.attempts[t.attempt_id]
         if a.generation != d.generations[track_id]:
@@ -174,12 +223,14 @@ class BudgetLedger:
 
     @property
     def account_balance(self) -> float | None:
-        snapshot = self.store.data.billing
+        with self.store.lock:
+            snapshot = self.store.data.billing
         return snapshot.balance if snapshot else None
 
     @property
     def available(self) -> float:
-        d = self.store.data
+        with self.store.lock:
+            d = self.store.data
         if d.billing and d.billing.billing_unit is BillingUnit.NONE:
             return float("inf")
         balance = d.billing.balance if d.billing else None
@@ -194,9 +245,17 @@ class BudgetLedger:
     def update_account(self, snapshot: BillingSnapshot) -> None:
         with self.store.lock:
             d = self.store.data
-            if d.billing and snapshot.observed_at_s < d.billing.observed_at_s:
-                return
-            self.store.commit(replace(d, billing=snapshot))
+            previous = (
+                d.last_account_balance
+                if d.last_billing_observed_at_s is not None
+                else (d.billing.balance if d.billing else None)
+            )
+            drop = (
+                max(0.0, previous - snapshot.balance)
+                if previous is not None and snapshot.balance is not None
+                else 0.0
+            )
+            self.record_billed_delta(None, drop, snapshot=snapshot, distribute=True)
 
     def reserve(
         self,
@@ -241,6 +300,7 @@ class BudgetLedger:
         amount: float,
         *,
         snapshot: BillingSnapshot | None = None,
+        distribute: bool = False,
     ) -> None:
         """Apply attributed spend and optionally the matching account reading together."""
         with self.store.lock:
@@ -248,15 +308,26 @@ class BudgetLedger:
             if amount < 0:
                 raise ValueError("negative billed delta")
             if snapshot:
-                if d.billing and snapshot.observed_at_s < d.billing.observed_at_s:
-                    raise ValueError("stale billing snapshot")
-                d = replace(d, billing=snapshot)
-            if request_id is None:
-                d = replace(d, unattributed_cu=d.unattributed_cu + amount)
-            else:
-                lease = d.leases[request_id]
-                lease = replace(
-                    lease, billed_since_reserve=lease.billed_since_reserve + amount
+                if d.billing and snapshot.observed_at_s <= d.billing.observed_at_s:
+                    return
+                d = replace(
+                    d,
+                    billing=snapshot,
+                    last_billing_observed_at_s=snapshot.observed_at_s,
+                    last_account_balance=snapshot.balance,
                 )
-                d = replace(d, leases={**d.leases, request_id: lease})
-            self.store.commit(d)
+            leases = dict(d.leases)
+            keys = list(leases) if distribute else ([request_id] if request_id else [])
+            for key in keys:
+                lease = leases[key]
+                charged = min(amount, lease.reserved_remaining)
+                if charged:
+                    leases[key] = replace(
+                        lease, billed_since_reserve=lease.billed_since_reserve + charged
+                    )
+                    amount -= charged
+                if not amount:
+                    break
+            self.store.commit(
+                replace(d, leases=leases, unattributed_cu=d.unattributed_cu + amount)
+            )

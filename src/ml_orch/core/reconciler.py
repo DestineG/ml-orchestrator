@@ -14,12 +14,14 @@ from ml_orch.contracts.enums import LeaseState as L
 from ml_orch.contracts.enums import ManifestKind as M
 from ml_orch.contracts.enums import ProviderInstanceState as P
 from ml_orch.contracts.errors import (
+    GenerationConflictError,
     MlOrchError,
     StorageIncompleteListError,
     StorageIntegrityError,
 )
 from ml_orch.contracts.spec_policy import TrackState
 from ml_orch.contracts.storage import ManifestDocument, ObjectRef, StorageBackend
+from ml_orch.contracts.workload import WorkloadResult
 
 from .broker import HttpBroker
 from .ledger import ControlStateStore, LeaseRecord
@@ -27,7 +29,12 @@ from .state_machines import AttemptStateMachine
 
 
 def verify(storage: StorageBackend, ref: ObjectRef, *, read: bool = False) -> bytes:
-    """Hash the downloaded bytes independently of backend checksum support."""
+    """Trust server SHA-256 only for an exact object binding."""
+    if not read and storage.capabilities().server_checksum_algo == "sha256":
+        actual = storage.head(ref.object_id)
+        if actual is None or replace(actual, version=ref.version) != ref:
+            raise StorageIntegrityError(ref.object_id)
+        return b""
     with TemporaryDirectory() as directory:
         path = Path(directory) / "object"
         storage.get_file(ref, str(path))
@@ -38,6 +45,30 @@ def verify(storage: StorageBackend, ref: ObjectRef, *, read: bool = False) -> by
         if path.stat().st_size != ref.size or digest.hexdigest() != ref.sha256:
             raise StorageIntegrityError(ref.object_id)
         return path.read_bytes() if read else b""
+
+
+def _verify_result(storage: StorageBackend, doc: ManifestDocument) -> None:
+    prefix = f"tracks/{doc.track_id}/attempts/{doc.attempt_id}/artifacts/"
+    outputs: dict[str, ObjectRef] = {}
+    for ref in doc.artifacts:
+        name = ref.uri.removeprefix(prefix)
+        if (
+            not ref.uri.startswith(prefix)
+            or name in outputs
+            or "\\" in name
+            or any(part in ("", ".", "..") for part in name.split("/"))
+        ):
+            raise StorageIntegrityError("invalid or duplicate artifact URI")
+        outputs[name] = ref
+    result = outputs.pop("result.json", None)
+    if not result:
+        raise StorageIntegrityError("missing result.json")
+    report = WorkloadResult.from_json(verify(storage, result, read=True))
+    for declared in report.artifacts:
+        if declared != "result.json" and declared not in outputs:
+            raise StorageIntegrityError("missing declared output")
+    for ref in outputs.values():
+        verify(storage, ref)
 
 
 class Reconciler:
@@ -87,6 +118,23 @@ class Reconciler:
             self.store.save(lease=lease, attempt=failed)
             return lease
 
+    def abandon_allocation(self, track_id: str) -> TrackState:
+        """Operator accepts responsibility for any unidentified remote allocation."""
+        with self.store.lock:
+            before = self.store.state(track_id)
+            _, a, lease = self.store.current(track_id)
+            if lease.state is not L.ALLOCATION_UNKNOWN or lease.lease_id:
+                raise GenerationConflictError("allocation is not unattributed")
+            self.store.save(
+                lease=lease.transition(L.RELEASE_PENDING).transition(L.RELEASED),
+                attempt=replace(
+                    a, state=A.FAILED, error_signature="allocation abandoned"
+                ),
+            )
+            if self.broker:
+                self.broker.changes(before)
+            return self.store.state(track_id)
+
     def release(self, request_id: str) -> LeaseRecord:
         with self.store.lock:
             lease = self.store.data.leases[request_id]
@@ -126,13 +174,18 @@ class Reconciler:
         prefix = f"tracks/{track_id}/attempts/{a.attempt_id}/"
         docs = []
         for item in self.storage.list(prefix).require_complete():
-            name = item.uri.rsplit("/", 1)[-1]
+            if not item.uri.startswith(prefix):
+                continue
+            name = item.uri.removeprefix(prefix)
+            if "/" in name or "\\" in name:
+                continue
             if not name.startswith("manifest.") or not name.endswith(".json"):
                 continue
             ref = self.storage.head(item.object_id)
             if (
                 not ref
                 or ref.object_id != item.object_id
+                or ref.uri != item.uri
                 or (item.sha256 and item.sha256 != ref.sha256)
             ):
                 raise StorageIncompleteListError(item.object_id)
@@ -155,9 +208,26 @@ class Reconciler:
             docs, key=lambda pair: (pair[0].seq, pair[1].object_id), reverse=True
         )
 
+    def _freeze(self, key: str) -> None:
+        t, a, lease = self.store.current(key)
+        if lease.state not in (L.RELEASE_PENDING, L.RELEASED):
+            lease = lease.transition(L.RELEASE_PENDING)
+        self.store.save(
+            track=replace(
+                t, result=(), latest_manifest_ref=None, resume_anchor=a.resume_from
+            ),
+            attempt=replace(a, state=A.FROZEN_CONFLICT),
+            lease=lease,
+        )
+        self.release(lease.request_id)
+
     def check_conflict(self, track_id: str) -> bool:
+        with self.store.lock:
+            return self._check_conflict(track_id)
+
+    def _check_conflict(self, track_id: str) -> bool:
         """A later listing can reveal conflicting facts after initial promotion."""
-        t, a, _ = self.store.current(track_id)
+        _, a, _ = self.store.current(track_id)
         if a.state is A.FROZEN_CONFLICT:
             return True
         if not a.terminal:
@@ -170,15 +240,7 @@ class Reconciler:
                 replace(doc, seq=a.terminal.seq, created_at_s=a.terminal.created_at_s)
                 != a.terminal
             ):
-                self.store.save(
-                    track=replace(
-                        t,
-                        result=(),
-                        latest_manifest_ref=None,
-                        resume_anchor=a.resume_from,
-                    ),
-                    attempt=replace(a, state=A.FROZEN_CONFLICT),
-                )
+                self._freeze(track_id)
                 if self.broker:
                     self.broker.changes(before)
                 return True
@@ -190,7 +252,10 @@ class Reconciler:
         with self.store.lock:
             before = self.store.state(track_id)
             _t, a, l = self.store.current(track_id)
-            if l.state is L.ALLOCATION_UNKNOWN:
+            if a.state is A.FROZEN_CONFLICT and l.state in (L.OCCUPIED, L.UNKNOWN):
+                # Recover conflicts persisted before lease cleanup was introduced.
+                self._freeze(track_id)
+            elif l.state is L.ALLOCATION_UNKNOWN:
                 self.reconcile_allocation(l.request_id)
             elif l.state in (L.RELEASE_PENDING, L.RELEASED):
                 try:
@@ -201,17 +266,33 @@ class Reconciler:
                 before = self.store.state(track_id)
                 if l.state is L.RELEASE_PENDING:
                     self.release(l.request_id)
-            elif (
-                l.state in (L.OCCUPIED, L.UNKNOWN) and a.state is not A.FROZEN_CONFLICT
-            ):
+            elif l.state in (L.OCCUPIED, L.UNKNOWN):
                 self._adjudicate(track_id, channel_reachable)
             if self.broker:
                 self.broker.changes(before)
             return self.store.state(track_id)
 
+    def recheck_lost(self, key: str) -> None:
+        with self.store.lock:
+            before = self.store.state(key)
+            if before.attempt_state is A.LOST:
+                self._adjudicate(key, False)
+                if self.broker:
+                    self.broker.changes(before)
+                if self.store.state(key).attempt_state is not A.LOST:
+                    raise GenerationConflictError(
+                        "late terminal evidence, review before resume"
+                    )
+
     def _adjudicate(self, key: str, reachable: bool) -> None:
         t, a, lease = self.store.current(key)
         fence = a.fence(lease)
+        try:
+            absent = self.provider.inspect(fence.lease_id).state is P.ABSENT
+        except (OSError, MlOrchError, RuntimeError):
+            absent = False
+        if a.state is A.LOST and not absent:
+            raise GenerationConflictError("absence unconfirmed")
         try:
             docs = self._manifests(key)
             terminals = [
@@ -224,10 +305,13 @@ class Reconciler:
                     replace(other, seq=doc.seq, created_at_s=doc.created_at_s) != doc
                     for other, _ in terminals[1:]
                 ):
-                    self.store.save(attempt=replace(a, state=A.FROZEN_CONFLICT))
+                    self._freeze(key)
                     return
-                for artifact in doc.artifacts:
-                    verify(self.storage, artifact)
+                if doc.manifest_kind is M.TERMINAL_SUCCEEDED:
+                    _verify_result(self.storage, doc)
+                else:
+                    for artifact in doc.artifacts:
+                        verify(self.storage, artifact)
                 if doc.resume_anchor:
                     verify(self.storage, doc.resume_anchor)
                 state = {
@@ -243,14 +327,12 @@ class Reconciler:
                 )
                 a = replace(a, terminal=doc, error_signature=doc.error_signature)
             else:
-                try:
-                    absent = self.provider.inspect(fence.lease_id).state is P.ABSENT
-                except (OSError, MlOrchError, RuntimeError):
-                    absent = False
                 if not absent and reachable:
                     return
                 state = A.LOST if absent else A.UNKNOWN
-            if state in (A.LOST, A.FAILED, A.UNKNOWN):
+            if state in (A.LOST, A.FAILED, A.UNKNOWN) and not (
+                terminals and terminals[0][0].resume_anchor
+            ):
                 for checkpoint, manifest in docs:
                     if checkpoint.checkpoint_ref and checkpoint.seq > a.checkpoint_seq:
                         try:
@@ -269,17 +351,15 @@ class Reconciler:
         except (OSError, MlOrchError, ValueError, RuntimeError) as exc:
             if self.broker:
                 self.broker.emit(key, EventKind.STORAGE_WARNING, str(exc))
-            if reachable:
-                try:
-                    if self.provider.inspect(fence.lease_id).state is not P.ABSENT:
-                        return
-                except (OSError, MlOrchError, RuntimeError):
-                    return
+            if a.state is A.LOST:
+                raise
+            if reachable and not absent:
+                return
             t, a, lease = self.store.current(key)
             state = A.UNKNOWN
         target = (
             L.RELEASE_PENDING if AttemptStateMachine.is_terminal(state) else L.UNKNOWN
         )
-        if lease.state != target:
+        if lease.state not in (target, L.RELEASED):
             lease = lease.transition(target)
         self.store.save(track=t, attempt=replace(a, state=state), lease=lease)
