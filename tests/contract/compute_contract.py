@@ -1,7 +1,8 @@
-"""Run against an isolated account with immediately visible inventory."""
+"""Run against an isolated account with eventually visible inventory."""
 
 from collections.abc import Callable
 from dataclasses import replace
+from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
@@ -28,10 +29,24 @@ def run_compute_provider_contract(
     hardware: HardwareRequirement | None = None,
     bootstrap: NodeBootstrapConfig | None = None,
     port: int = 8080,
+    visibility_timeout_s: float = 5,
 ) -> None:
     hardware = hardware or HardwareRequirement()
     bootstrap = bootstrap or NodeBootstrapConfig(("python3", "-V"))
     provider = factory()
+
+    def eventually(predicate: Callable[[], bool]) -> None:
+        deadline = monotonic() + visibility_timeout_s
+        while True:
+            try:
+                if predicate():
+                    return
+            except AllocationAmbiguousError:
+                pass
+            if monotonic() >= deadline:
+                pytest.fail("provider inventory failed to converge")
+            sleep(0.05)
+
     caps = provider.capabilities()
     limit = caps.max_concurrent_tunnels_per_lease
     assert limit is None or (limit > 0) == caps.supports_port_forward
@@ -51,6 +66,7 @@ def run_compute_provider_contract(
     try:
         assert lease.provider_name == caps.provider_name
         assert lease.resource_ownership == caps.resource_ownership
+        eventually(lambda: provider.inspect(key).state is ProviderInstanceState.RUNNING)
         inspection = provider.inspect(key)
         assert inspection.state is ProviderInstanceState.RUNNING
         if hardware.gpu_count:
@@ -58,11 +74,12 @@ def run_compute_provider_contract(
                 len({gpu.device_id for gpu in inspection.gpu_info})
                 >= hardware.gpu_count
             )
+        eventually(lambda: any(item.lease_id == key for item in provider.list()))
         listed = [item for item in provider.list() if item.lease_id == key]
         assert len(listed) == 1
         if caps.allocation.supports_lookup_by_request_id:
             assert listed[0].request_id == lease.request_id == request
-            assert provider.reconcile(request) == lease
+            eventually(lambda: provider.reconcile(request) == lease)
         if caps.allocation.supports_idempotent_allocate:
             assert provider.acquire(request, hardware) == lease
         billing = provider.get_billing()
@@ -79,11 +96,11 @@ def run_compute_provider_contract(
                 for _ in range(limit or 1):
                     assert provider.connect(key, port)
                 if limit:
-                    with pytest.raises(RuntimeError):
+                    with pytest.raises(RuntimeError, match="429"):
                         provider.connect(key, port)
                     if limit == 1:
                         assert provider.connect(key, port, force=True)
-                        with pytest.raises(RuntimeError):
+                        with pytest.raises(RuntimeError, match="429"):
                             provider.connect(key, port)
             finally:
                 provider.disconnect(key)
@@ -101,18 +118,24 @@ def run_compute_provider_contract(
                     assert lease.gpu_ids and other.gpu_ids
                     assert set(lease.gpu_ids).isdisjoint(other.gpu_ids)
                 assert provider.release(key)
-                assert (
-                    provider.inspect(other.lease_id).state
-                    is ProviderInstanceState.RUNNING
+                eventually(
+                    lambda: (
+                        provider.inspect(other.lease_id).state
+                        is ProviderInstanceState.RUNNING
+                    )
                 )
-                assert any(item.lease_id == other.lease_id for item in provider.list())
+                eventually(
+                    lambda: any(
+                        item.lease_id == other.lease_id for item in provider.list()
+                    )
+                )
             finally:
                 assert provider.release(other.lease_id)
     finally:
         assert provider.release(key)
     assert provider.release(key)
-    assert provider.inspect(key).state is ProviderInstanceState.ABSENT
-    assert all(item.lease_id != key for item in provider.list())
+    eventually(lambda: provider.inspect(key).state is ProviderInstanceState.ABSENT)
+    eventually(lambda: all(item.lease_id != key for item in provider.list()))
     if not caps.allocation.supports_lookup_by_request_id:
         return
     missing = uuid4().hex

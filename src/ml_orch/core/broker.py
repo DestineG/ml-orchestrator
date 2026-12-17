@@ -29,9 +29,14 @@ from ml_orch.contracts.spec_policy import SemanticEvent, TrackState
 
 from .ledger import ControlStateStore
 from .state_machines import AttemptStateMachine
+from .targets import TargetResolver
 
 T = TypeVar("T", bound=Message)
 R = TypeVar("R")
+
+
+class InvalidRequestError(ValueError):
+    """Definitive request rejection, independent of transport availability."""
 
 
 class HttpRuntimeClient(api.RuntimeServiceClient):
@@ -65,15 +70,15 @@ class HttpRuntimeClient(api.RuntimeServiceClient):
                 raw = reply.read(api.MAX_HTTP_PAYLOAD_BYTES + 1)
         except HTTPError as exc:
             with exc:
+                if exc.code in (400, 422):
+                    raise InvalidRequestError(f"HTTP {exc.code}") from exc
                 try:
                     error = ErrorResponse.from_json(
                         exc.read(api.MAX_HTTP_PAYLOAD_BYTES + 1)
                     )
                 except ValueError:
                     if 400 <= exc.code < 500:
-                        rejection = MlOrchError(f"HTTP {exc.code}")
-                        rejection.http_status = exc.code
-                        raise rejection from exc
+                        raise ValueError(f"HTTP {exc.code}") from exc
                     raise ConnectionError(f"unexpected HTTP {exc.code}") from exc
                 raise error_from_dict(error.to_dict()) from exc
         return response.from_json(raw)
@@ -103,26 +108,36 @@ class HttpRuntimeClient(api.RuntimeServiceClient):
         )
 
 
+class ClientPool(dict[tuple[str, str], api.RuntimeServiceClient]):
+    def __getitem__(self, key: tuple[str, str] | str) -> api.RuntimeServiceClient:
+        # Preserve default-target lookups without duplicate entries.
+        return super().__getitem__(("default", key) if isinstance(key, str) else key)
+
+
 class HttpBroker:
     def __init__(
         self,
-        provider: ComputeProvider,
+        provider: ComputeProvider | None,
         store: ControlStateStore,
         *,
         remote_port: int = 8080,
         clock: Callable[[], float] = time.monotonic,
         client_factory: Callable[[str], api.RuntimeServiceClient] = HttpRuntimeClient,
     ) -> None:
+        self.resolver: TargetResolver | None = None
         self.provider = provider
         self.store = store
         self.remote_port = remote_port
         self.clock = clock
         self.client_factory = client_factory
-        self.clients: dict[str, api.RuntimeServiceClient] = {}
-        self.last_seen: dict[api.GenerationFence, float] = {}
+        self.clients = ClientPool()
+        self.last_seen: dict[tuple[str, api.GenerationFence], float] = {}
         self.events: list[SemanticEvent] = []
-        self.logs: dict[str, api.LogsResponse] = {}
-        self._observed: dict[api.GenerationFence, api.RuntimeStateResponse] = {}
+        self.logs: dict[tuple[str, str], api.LogsResponse] = {}
+        self.log_cursors: dict[tuple[str, api.GenerationFence], str] = {}
+        self._observed: dict[
+            tuple[str, api.GenerationFence], api.RuntimeStateResponse
+        ] = {}
 
     def emit(self, track_id: str, kind: E, message: str) -> None:
         state = self.store.state(track_id)
@@ -152,26 +167,41 @@ class HttpBroker:
         if before.policy_rev != after.policy_rev:
             self.emit(key, E.POLICY_UPDATED, str(after.policy_rev))
 
-    def disconnect(self, lease_id: str) -> None:
-        self.clients.pop(lease_id, None)
-        self.provider.disconnect(lease_id)
+    def _binding(self, target_id: str) -> tuple[ComputeProvider, int]:
+        if self.resolver:
+            target = self.resolver.resolve(target_id)
+            return target.provider, target.remote_port
+        if self.provider is None or target_id != "default":
+            raise ValueError("missing broker provider")
+        return self.provider, self.remote_port
+
+    def disconnect(self, lease_id: str, *, target_id: str = "default") -> None:
+        key = (target_id, lease_id)
+        with self.store.mutex("lease", repr(key)):
+            self.clients.pop(key, None)
+            self._binding(target_id)[0].disconnect(lease_id)
 
     def call(
-        self, lease_id: str, operation: Callable[[api.RuntimeServiceClient], R]
+        self,
+        lease_id: str,
+        operation: Callable[[api.RuntimeServiceClient], R],
+        *,
+        target_id: str = "default",
+        on_retry: Callable[[], None] | None = None,
     ) -> R:
-        with self.store.lock:
+        key = (target_id, lease_id)
+        with self.store.mutex("lease", repr(key)):
+            provider, port = self._binding(target_id)
             for force in (False, True):
                 try:
-                    if force or lease_id not in self.clients:
-                        url = self.provider.connect(
-                            lease_id, self.remote_port, force=force
-                        )
-                        self.clients[lease_id] = self.client_factory(url)
-                    return operation(self.clients[lease_id])
+                    if force or key not in self.clients:
+                        url = provider.connect(lease_id, port, force=force)
+                        self.clients[key] = self.client_factory(url)
+                    return operation(self.clients[key])
                 except Exception as exc:
                     if force:
                         try:
-                            self.disconnect(lease_id)
+                            self.disconnect(lease_id, target_id=target_id)
                         except (OSError, MlOrchError, RuntimeError):
                             pass
                     if not (
@@ -179,7 +209,9 @@ class HttpBroker:
                         or (isinstance(exc, RuntimeError) and "429" in str(exc))
                     ):
                         raise
-                    self.clients.pop(lease_id, None)
+                    self.clients.pop(key, None)
+                    if not force and on_retry:
+                        on_retry()
                     if force:
                         raise ConnectionError("runtime transport unavailable") from exc
             raise AssertionError("unreachable")
@@ -199,17 +231,20 @@ class HttpBroker:
             if not track or lease_id != fence.lease_id:
                 raise GenerationConflictError()
             key = track.track_id
+        with self.store.track_lock(key):
             t, a, lease = self.store.current(key)
+            cursor = (t.target_id, fence)
             fence.require_current(a.fence(lease))
             if AttemptStateMachine.is_terminal(a.state):
                 return None
             before = self.store.state(key)
-            seen = self.last_seen.setdefault(fence, self.clock())
+            seen = self.last_seen.setdefault(cursor, self.clock())
             query = api.StateQuery(lease_id, a.attempt_id, a.generation)
             try:
-                state = self.call(lease_id, lambda c: c.get_state(query))
-            except GenerationConflictError:
-                raise
+                state = self.call(
+                    lease_id, lambda c: c.get_state(query), target_id=t.target_id
+                )
+                state.fence.require_current(fence)
             except (
                 OSError,
                 MlOrchError,
@@ -229,9 +264,12 @@ class HttpBroker:
                     )
                     self.emit(key, E.HEARTBEAT_TIMEOUT, "runtime unreachable")
                     self.changes(before)
+                if isinstance(exc, GenerationConflictError):
+                    raise
                 return None
-            state.fence.require_current(fence)
-            self.last_seen[fence] = self.clock()
+            with self.store.lock:
+                self.store.validate_operation()
+            self.last_seen[cursor] = self.clock()
             # A node exit is evidence to reconcile, never proof of publication.
             observed = state.state
             if AttemptStateMachine.is_terminal(observed):
@@ -240,16 +278,41 @@ class HttpBroker:
                 lease = lease.transition(L.UNKNOWN)
             elif observed is not A.UNKNOWN and lease.state is L.UNKNOWN:
                 lease = lease.transition(L.OCCUPIED)
+            confirmed = False
+            if a.pending_policy:
+                if (
+                    state.policy_rev == a.pending_policy.body.policy.policy_rev
+                    and a.pending_reservation is not None
+                ):
+                    t = replace(t, policy=a.pending_policy.body.policy)
+                    lease = replace(lease, initial_reservation=a.pending_reservation)
+                    confirmed = True
+                elif (
+                    state.policy_rev == t.policy.policy_rev
+                    and a.previous_reservation is not None
+                    and (
+                        state.state is A.DRAINING
+                        or AttemptStateMachine.is_terminal(state.state)
+                    )
+                ):
+                    # An old revision is conclusive only once mutations are frozen.
+                    lease = replace(lease, initial_reservation=a.previous_reservation)
+                    confirmed = True
+                if confirmed:
+                    a = a.clear_pending_policy()
             if (
-                observed != a.state
+                confirmed
+                or observed != a.state
                 or lease.state != before.lease_state
                 or not a.start_accepted
             ):
                 self.store.save(
-                    attempt=replace(a, state=observed, start_accepted=True), lease=lease
+                    track=t,
+                    attempt=replace(a, state=observed, start_accepted=True),
+                    lease=lease,
                 )
                 self.changes(before)
-            prev = self._observed.get(fence)
+            prev = self._observed.get(cursor)
             if (
                 state.latest_object_ref
                 and (not prev or prev.latest_object_ref != state.latest_object_ref)
@@ -270,21 +333,24 @@ class HttpBroker:
                 and "storage" in state.error_signature.lower()
             ):
                 self.emit(key, E.STORAGE_WARNING, state.error_signature)
-            self._observed[fence] = state
+            self._observed[cursor] = state
             if log_offset is not None:
-                previous = self.logs.get(lease_id) if prev else None
                 logs = api.LogsQuery(
                     lease_id,
                     a.attempt_id,
                     a.generation,
                     log_offset,
                     65536,
-                    previous.stream_id if previous else None,
+                    self.log_cursors.get(cursor),
                 )
                 try:
-                    self.logs[lease_id] = self.call(
-                        lease_id, lambda c: c.get_logs(logs)
+                    result = self.call(
+                        lease_id, lambda c: c.get_logs(logs), target_id=t.target_id
                     )
+                    with self.store.lock:
+                        self.store.validate_operation()
+                    self.logs[t.target_id, lease_id] = result
+                    self.log_cursors[cursor] = result.stream_id
                 except GenerationConflictError:
                     raise
                 except (OSError, MlOrchError, RuntimeError, ValueError):

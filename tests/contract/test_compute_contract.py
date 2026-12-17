@@ -40,3 +40,27 @@ def test_unattributed_inventory() -> None:
     assert provider.list() == [replace(lease, request_id=None)]
     with pytest.raises(AllocationAmbiguousError):
         provider.reconcile("r")
+
+
+def test_delayed_visibility_without_forwarding() -> None:
+    caps = replace(
+        DEFAULT_CAPABILITIES,
+        supports_port_forward=False,
+        max_concurrent_tunnels_per_lease=0,
+    )
+    run_compute_provider_contract(
+        lambda: MockComputeProvider(caps, delayed_list_visibility=2)
+    )
+
+
+def test_wrong_tunnel_failure_is_not_a_limit() -> None:
+    class WrongError(MockComputeProvider):
+        def connect(
+            self, lease_id: str, remote_port: int, *, force: bool = False
+        ) -> str:
+            if lease_id in self.tunnels:
+                raise RuntimeError("offline")
+            return super().connect(lease_id, remote_port, force=force)
+
+    with pytest.raises(AssertionError, match="429"):
+        run_compute_provider_contract(WrongError)
