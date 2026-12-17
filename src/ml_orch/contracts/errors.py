@@ -24,6 +24,7 @@ class ErrorCode(str, Enum):
     PATH_SECURITY = "PATH_SECURITY"
     PROTOCOL_VERSION_MISMATCH = "PROTOCOL_VERSION_MISMATCH"
     HARDWARE_INCOMPATIBLE = "HARDWARE_INCOMPATIBLE"
+    TARGET_UNAVAILABLE = "TARGET_UNAVAILABLE"
 
 
 class MlOrchError(Exception):
@@ -124,6 +125,12 @@ class StorageAuthExpiredError(MlOrchError):
 class AttemptNotFoundError(MlOrchError):
     code = ErrorCode.ATTEMPT_NOT_FOUND
     http_status = 404
+
+
+class TargetUnavailableError(MlOrchError):
+    code = ErrorCode.TARGET_UNAVAILABLE
+    http_status = 503
+    retryable = True
 
 
 _ERROR_TYPES = {cls.code: cls for cls in MlOrchError.__subclasses__()}

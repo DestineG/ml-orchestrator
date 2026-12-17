@@ -119,8 +119,13 @@ class LocalControlService(ControlService):
         return cap
 
     def submit_experiment(
-        self, spec: ExperimentSpec, policy: ExperimentPolicy
+        self,
+        spec: ExperimentSpec,
+        policy: ExperimentPolicy,
+        *,
+        target_id: str | None = None,
     ) -> TrackState:
+        del target_id
         inputs = (
             self.input_resolver(spec)
             if self.input_resolver
@@ -440,8 +445,13 @@ class LocalControlService(ControlService):
             return self.store.state(track_id)
 
     def resume_experiment(
-        self, track_id: str, *, allow_restart_from_scratch: bool = False
+        self,
+        track_id: str,
+        *,
+        allow_restart_from_scratch: bool = False,
+        target_id: str | None = None,
     ) -> TrackState:
+        del target_id
         with self.store.lock:
             t, a, l = self.store.current(track_id)
             if a.state is A.FROZEN_CONFLICT or not AttemptStateMachine.is_terminal(

@@ -235,13 +235,13 @@ def test_unpublished(name: str) -> None:
 def test_control_and_errors() -> None:
     assert len(LeaseState) == 8
     roundtrip(
-        TrackState("t", "a" * 64, 1, AttemptState.FROZEN_CONFLICT),
+        TrackState("t", "a" * 64, 1, AttemptState.FROZEN_CONFLICT, target_id="colab"),
         SemanticEvent(
             "t", EventKind.FROZEN_CONFLICT, 3, "conflicting terminal manifests"
         ),
     )
     classes = e.MlOrchError.__subclasses__()
-    assert len(classes) == len(e.ErrorCode) == 16
+    assert len(classes) == len(e.ErrorCode) == 17
     for cls in classes:
         err = cls("detail")
         response = e.ErrorResponse.from_error(err)

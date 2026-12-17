@@ -96,6 +96,7 @@ class TrackState(Message):
     lease_state: LeaseState | None = None
     resume_anchor: ObjectRef | None = None
     latest_manifest_ref: ObjectRef | None = None
+    target_id: Name | None = None
 
 
 @dataclass(frozen=True)
@@ -110,13 +111,21 @@ class SemanticEvent(Message):
 
 class ControlService(Protocol):
     def submit_experiment(
-        self, spec: ExperimentSpec, policy: ExperimentPolicy
+        self,
+        spec: ExperimentSpec,
+        policy: ExperimentPolicy,
+        *,
+        target_id: str | None = None,
     ) -> TrackState: ...
     def get_experiment_state(self, track_id: str) -> TrackState: ...
     def update_policy(self, track_id: str, policy: ExperimentPolicy) -> TrackState: ...
     def stop_experiment(self, track_id: str) -> TrackState: ...
     def resume_experiment(
-        self, track_id: str, *, allow_restart_from_scratch: bool = False
+        self,
+        track_id: str,
+        *,
+        allow_restart_from_scratch: bool = False,
+        target_id: str | None = None,
     ) -> TrackState:
         """Require a verified resume anchor unless a fresh start is explicitly allowed."""
         ...

@@ -91,6 +91,12 @@ class ObjectPackaging(str, Enum):
     TAR = "tar"
 
 
+class TargetState(str, Enum):
+    ACTIVE = "ACTIVE"
+    DRAINING = "DRAINING"
+    REMOVED = "REMOVED"
+
+
 NODE_REPORTABLE_ATTEMPT_STATES: frozenset[AttemptState] = frozenset(AttemptState) - {
     AttemptState.PENDING,
     AttemptState.LOST,
