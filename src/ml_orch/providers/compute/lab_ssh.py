@@ -53,7 +53,9 @@ class LabHostConfig:
     free_vram_min_ratio: float = 0.85
 
     def __post_init__(self) -> None:
-        for value in (self.name, self.user, self.hostname, self.fallback_hostname):
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]+", self.name):
+            raise ValueError("invalid SSH target")
+        for value in (self.user, self.hostname, self.fallback_hostname):
             if value is not None and not re.fullmatch(r"[a-zA-Z0-9_.:-]+", value):
                 raise ValueError("invalid SSH target")
         if self.name in (".", "..") or not self.slot_dir.strip():
@@ -303,19 +305,20 @@ def stop(path, slot):
                     seeds.add(pid)
             except (ProcessLookupError, FileNotFoundError, PermissionError):
                 continue
-        order = []
-        seen = set()
-        queue = list(seeds)
-        while queue:
-            pid = queue.pop(0)
-            if pid in seen:
-                continue
-            seen.add(pid)
-            order.append(pid)
-            queue.extend(children.get(pid, ()))
+        kill_order = []
+        visited = set()
+        def visit(pid):
+            if pid in visited:
+                return
+            visited.add(pid)
+            for child in sorted(children.get(pid, ())):
+                visit(child)
+            kill_order.append(pid)
+        for pid in sorted(seeds):
+            visit(pid)
         my_pid = os.getpid()
         my_pgrp = getattr(os, "getpgrp", lambda: -1)()
-        for pid in reversed(order):
+        for pid in kill_order:
             if pid == my_pid:
                 continue
             try:
@@ -339,7 +342,7 @@ def main(lock):
         return {"mismatch": "slot namespace or machine mismatch"}
     lease_q = q.get("lease")
     if isinstance(lease_q, str):
-        parts = lease_q.split(":")
+        parts = lease_q.rsplit(":", 2)
         if len(parts) == 3 and parts[1] != ns:
             return {"mismatch": "lease machine or slot namespace mismatch"}
     slots = {}
@@ -489,18 +492,26 @@ class LabSSHProvider:
             path.write_text("\n".join(lines) + "\n", encoding="utf-8")
             yield ["ssh", "-F", str(path)]
 
-    def _record_ns(self, lease_id: str) -> None:
-        parts = lease_id.split(":")
+    def _record_ns(self, lease_id: str, error: type[Exception]) -> None:
+        parts = lease_id.rsplit(":", 2)
         if len(parts) == 3 and parts[1]:
             with self._lock:
-                self._expected_ns = parts[1]
+                if self._expected_ns is None:
+                    self._expected_ns = parts[1]
+                elif self._expected_ns != parts[1]:
+                    raise error("conflicting lease namespace pin")
 
     def _rpc_with_target(
         self, op: str, *, timeout: int = 120, **kwargs: object
     ) -> tuple[Any, tuple[str, int]]:
+        error = (
+            AllocationAmbiguousError
+            if op in ("list", "acquire")
+            else TargetUnavailableError
+        )
         lease = kwargs.get("lease")
         if isinstance(lease, str):
-            self._record_ns(lease)
+            self._record_ns(lease, error)
         with self._lock:
             expected_ns = self._expected_ns
         q = dict(
@@ -517,11 +528,6 @@ class LabSSHProvider:
         data = base64.b64encode(json.dumps(q).encode()).decode()
         source = (
             f'import base64,json\nq=json.loads(base64.b64decode("{data}"))\n' + _REMOTE
-        )
-        error = (
-            AllocationAmbiguousError
-            if op in ("list", "acquire")
-            else TargetUnavailableError
         )
         for target in self._targets():
             with self._ssh(*target) as ssh:
@@ -544,11 +550,11 @@ class LabSSHProvider:
             if isinstance(value, dict) and "mismatch" in value:
                 raise error(value["mismatch"])
             if isinstance(value, dict) and isinstance(value.get("lease_id"), str):
-                self._record_ns(value["lease_id"])
+                self._record_ns(value["lease_id"], error)
             elif isinstance(value, list):
                 for item in value:
                     if isinstance(item, dict) and isinstance(item.get("lease_id"), str):
-                        self._record_ns(item["lease_id"])
+                        self._record_ns(item["lease_id"], error)
                         break
             return value, target
         raise error(f"SSH unavailable for {self.account_id}")
@@ -621,26 +627,23 @@ class LabSSHProvider:
                     raise ConnectionError("lease absent")
             except TargetUnavailableError as exc:
                 raise ConnectionError(str(exc)) from exc
-            targets = [preferred, *(t for t in self._targets() if t != preferred)]
-            for target in targets:
-                with socket.socket() as sock:
-                    sock.bind(("127.0.0.1", 0))
-                    port = sock.getsockname()[1]
-                forward = f"127.0.0.1:{port}:127.0.0.1:{remote_port}"
-                with self._ssh(*target) as ssh:
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            forward = f"127.0.0.1:{port}:127.0.0.1:{remote_port}"
+            with self._ssh(*preferred) as ssh:
+                try:
+                    proc = self._spawn([*ssh, "-N", "-L", forward, "lab-target"])
                     try:
-                        proc = self._spawn([*ssh, "-N", "-L", forward, "lab-target"])
-                        try:
-                            self._wait(proc, port)
-                        except BaseException:
-                            _terminate(proc)
-                            raise
-                    except (OSError, subprocess.TimeoutExpired):
-                        continue
-                    # OpenSSH has read its config by the time it starts listening.
-                    tunnels.append(proc)
-                    return f"http://127.0.0.1:{port}"
-            raise ConnectionError("SSH tunnel failed")
+                        self._wait(proc, port)
+                    except BaseException:
+                        _terminate(proc)
+                        raise
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise ConnectionError("SSH tunnel failed") from exc
+                # OpenSSH has read its config by the time it starts listening.
+                tunnels.append(proc)
+                return f"http://127.0.0.1:{port}"
 
     def disconnect(self, lease_id: str) -> None:
         with self._lock:

@@ -592,6 +592,10 @@ def test_listing_guard(drive: Drive) -> None:
     listed = store.list("")
     assert [obj.uri for obj in listed.items] == ["ok"]
     assert listed.incomplete_search is True
+    # Non-empty prefix must still report incomplete_search when a managed item has a blank/control-char URI
+    scoped = store.list("tracks/t1/")
+    assert scoped.items == ()
+    assert scoped.incomplete_search is True
     drive.repeat_token = True
     with pytest.raises(OSError, match="Repeated Drive pageToken"):
         store.list("")

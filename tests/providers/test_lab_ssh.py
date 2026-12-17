@@ -621,6 +621,10 @@ def test_host_aliases_share_machine_locks_and_reject_namespace_drift(
         a.release(first.lease_id)
     slot["machine_id"] = orig_mid
     path.write_text(json.dumps(slot))
+    # Conflicting namespace pin on a live provider fails closed
+    assert a.inspect("545server4:deadbeefcafe:" + "0" * 32).state is ProviderInstanceState.UNKNOWN
+    with pytest.raises(TargetUnavailableError):
+        a.release("545server4:deadbeefcafe:" + "0" * 32)
     assert a.release(first.lease_id) and b.release(second.lease_id)
 
 
@@ -670,6 +674,7 @@ def test_pending_recovery(lab: Remote, states: str, operation: str) -> None:
         ("slot_dir", ""),
         ("slot_dir", "  "),
         ("name", ".."),
+        ("name", "gpu:1"),
     ],
 )
 def test_invalid_paths(lab: Remote, field: str, value: str) -> None:

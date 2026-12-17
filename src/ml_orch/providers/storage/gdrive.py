@@ -317,11 +317,7 @@ class GoogleDriveBackend:
         object_id: str | None = None,
         packaging: ObjectPackaging = ObjectPackaging.FILE,
     ) -> ObjectRef:
-        if (
-            not isinstance(uri, str)
-            or not uri.strip()
-            or re.search(r"[\x00-\x1f\x7f]", uri)
-        ):
+        if not _valid_uri(uri):
             raise ValueError("Invalid Drive object URI")
         metadata: dict[str, object] = {
             "name": uri.rsplit("/", 1)[-1] or uri,
@@ -496,7 +492,7 @@ class GoogleDriveBackend:
                 if not managed:
                     continue
                 uri = _extract_uri(item)
-                if not uri:
+                if not uri or not _valid_uri(uri):
                     # A corrupt managed description could belong to this prefix.
                     incomplete = True
                     continue
@@ -566,6 +562,14 @@ def _upload_progress(response: HTTPResponse) -> int | dict[str, Any]:
     if not match:
         raise StorageIntegrityError("Invalid Drive upload range")
     return int(match[1]) + 1
+
+
+def _valid_uri(uri: object) -> bool:
+    return (
+        isinstance(uri, str)
+        and bool(uri.strip())
+        and not re.search(r"[\x00-\x1f\x7f]", uri)
+    )
 
 
 def _extract_uri(item: dict[str, Any]) -> str | None:
