@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-import base64
+import ast
 import json
 import os
 import socket
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import IO
+from unittest.mock import patch
 
 import pytest
 
@@ -32,8 +34,13 @@ from ml_orch.contracts.errors import (
 from ml_orch.providers.compute.colab import (
     ColabProvider,
     CommandResult,
+    _quoted,
+    _run,
+    colab_node_bootstrap_config,
     colab_self_release,
+    colab_self_release_or_raise,
     discover_tbe_runtime_addr,
+    run_colab_node,
 )
 
 ENDPOINT = "m-s-use4a5-128jfrjlm2m3i"
@@ -82,6 +89,9 @@ class FakeCLI:
         self.error = ""
         self.ssh_error = ""
         self.timeout = 0.0
+        self.stdin = ""
+        self.stop_miss = ""
+        self.usage = USAGE
         self.provider = ColabProvider(
             account_id="research",
             runner=self.run,
@@ -90,30 +100,41 @@ class FakeCLI:
             colab_bin=BINARY,
         )
 
-    def run(self, argv: list[str], timeout: float) -> CommandResult:
+    def run(
+        self, argv: list[str], timeout: float, input_text: str | None = None
+    ) -> CommandResult:
+        self.stdin = input_text or ""
         self.calls.append(argv)
         self.timeout = timeout
         assert argv[0] == BINARY
         if self.error:
             return CommandResult(1, stderr=self.error)
         if argv[1] == "new":
-            self.sessions = f"[{argv[3]}] {ENDPOINT} | Hardware: T4 | Shape: STANDARD | Variant: GPU"
+            model = argv[argv.index("--gpu") + 1] if "--gpu" in argv else "CPU"
+            self.sessions = f"[{argv[3]}] {ENDPOINT} | Hardware: {model} | Shape: STANDARD | Variant: GPU"
             return CommandResult(
                 0,
                 (ENDPOINT if self.print_endpoint else "") + "\n[colab] Session READY.",
             )
         if argv[1] == "usage":
-            return CommandResult(0, USAGE)
+            return CommandResult(0, self.usage)
         if argv[1] == "sessions":
             return CommandResult(0, self.sessions)
         assert argv[1] in ("stop", "ssh")
         assert all(t.code is not None for t in self.tunnels)
         if argv[1] == "stop":
-            if self.sessions == EMPTY:
-                return CommandResult(
-                    1, stderr=f"[colab] Session '{argv[3]}' not found."
-                )
-            self.sessions = EMPTY
+            lines = self.sessions.splitlines()
+            for line in lines:
+                alias, endpoint, *_ = line.split()
+                target = endpoint if alias == "[?]" else alias.strip("[]")
+                if target == argv[3]:
+                    if self.stop_miss != "active":
+                        lines.remove(line)
+                        self.sessions = "\n".join(lines) or EMPTY
+                    if not self.stop_miss:
+                        return CommandResult(0)
+                    break
+            return CommandResult(1, stderr=f"[colab] Session '{argv[3]}' not found.")
         return CommandResult(0)
 
     def spawn(self, argv: list[str], errors: IO[bytes]) -> FakeSSH:
@@ -183,17 +204,17 @@ def test_acquire(
     assert p.estimate_rate_per_hour(hardware) == rate
     before = time.time()
     lease = p.acquire("123456789012345", hardware)
-    assert cli.calls == [[BINARY, "new", "-s", "mlorch-123456789012", *flags]]
+    assert cli.calls == [[BINARY, "new", "-s", "mlorch-e27a7686b8028cfe", *flags]]
     assert lease.lease_id == ENDPOINT and lease.request_id == "123456789012345"
     assert (
         lease.expires_at_s
         and before + 86400 <= lease.expires_at_s <= time.time() + 86400
     )
     assert lease.gpu_ids == (("0",) if hardware.gpu_count else ())
-    assert p.inspect("mlorch-123456789012").state is State.RUNNING
+    assert p.inspect("mlorch-e27a7686b8028cfe").state is State.RUNNING
     assert p.list()[0].request_id is None
     assert p.release(ENDPOINT)
-    assert cli.calls[-1] == [BINARY, "stop", "-s", ENDPOINT]
+    assert cli.calls[-1] == [BINARY, "stop", "-s", "mlorch-e27a7686b8028cfe"]
 
 
 @pytest.mark.parametrize(
@@ -229,7 +250,7 @@ def test_inventory_and_failure_modes(tmp_path: Path) -> None:
         ("m-s-other", None),
     ]
     assert p.inspect("demo").state is State.RUNNING
-    assert p.inspect("dem").state is State.ABSENT
+    assert p.inspect("dem").state is State.UNKNOWN
     cli.sessions = "Unexpected response"
     assert p.inspect("demo").state is State.UNKNOWN
     cli.error = "network unavailable"
@@ -270,14 +291,16 @@ def test_forward_and_force(tmp_path: Path) -> None:
             "ExitOnForwardFailure yes",
             "ServerAliveInterval 15",
             "ServerAliveCountMax 3",
-            f'ProxyCommand "{BINARY}" ssh --proxy-mode -s mlorch-abc -i "{key}"',
+            f'ProxyCommand "{BINARY}" ssh --proxy-mode -s mlorch-ba7816bf8f01cfea -i "{key}"',
         ):
             assert line in first.config
         with pytest.raises(RuntimeError, match="429"):
-            p.connect("mlorch-abc", 8081)
+            p.connect("mlorch-ba7816bf8f01cfea", 8081)
         p.connect(ENDPOINT, 8081, force=True)
         assert first.code == 0 and not first.path.exists()
-        assert "--proxy-mode --force -s mlorch-abc" in cli.tunnels[1].config
+        assert (
+            "--proxy-mode --force -s mlorch-ba7816bf8f01cfea" in cli.tunnels[1].config
+        )
     finally:
         p.disconnect(ENDPOINT)
     p.disconnect(ENDPOINT)
@@ -288,8 +311,8 @@ def test_missing_session_cannot_auto_create_vm(tmp_path: Path) -> None:
     cli = FakeCLI(tmp_path)
     lease = cli.provider.acquire("abc", HardwareRequirement())
     cli.sessions = EMPTY
-    for key in (lease.lease_id, "mlorch-abc"):
-        with pytest.raises(RuntimeError, match="No active local"):
+    for key in (lease.lease_id, "mlorch-ba7816bf8f01cfea"):
+        with pytest.raises(ConnectionError, match="No active local"):
             cli.provider.connect(key, 8080, force=True)
     assert not cli.tunnels
 
@@ -315,7 +338,7 @@ def test_ssh_errors(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         cli.provider.connect("demo; echo injected", 8080)
     Path(str(cli.key) + ".pub").unlink()
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(ConnectionError):
         cli.provider.connect("demo", 8080)
 
 
@@ -330,7 +353,7 @@ def test_bootstrap(tmp_path: Path) -> None:
     )
     p.bootstrap("demo", config)
     assert not cli.tunnels[0].path.exists()
-    *args, command = cli.calls[-1]
+    *args, python, dash = cli.calls[-1]
     assert args == [
         BINARY,
         "ssh",
@@ -341,13 +364,13 @@ def test_bootstrap(tmp_path: Path) -> None:
         str(cli.key.resolve()),
         "--",
     ]
-    assert cli.timeout == 17 and danger not in command
-    assert json.loads(base64.b64decode(command.split()[-1])) == [
-        list(config.command),
-        {"X": danger},
-        "/work dir",
-    ]
-    script = base64.b64decode(command.split("'")[1]).decode()
+    assert cli.timeout == 17 and (python, dash) == ("python3", "-")
+    assert all(danger not in arg for arg in cli.calls[-1])
+    script = cli.stdin
+    payload = ast.literal_eval(
+        script.splitlines()[1].removeprefix("cmd,env,cwd=json.loads(")[:-1]
+    )
+    assert json.loads(payload) == [list(config.command), {"X": danger}, "/work dir"]
     compile(script, "bootstrap", "exec")
     assert "start_new_session=True" in script and "stdin=subprocess.DEVNULL" in script
 
@@ -360,9 +383,15 @@ def test_self_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requests.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
         def do_POST(self) -> None:
             requests.append(self.path)
-            self.send_response(200 if len(requests) == 1 else 503)
+            self.send_response(200 if len(requests) == 1 else 302)
+            self.send_header("Location", "/redirected")
             self.end_headers()
 
     monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
@@ -380,3 +409,258 @@ def test_self_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             server.shutdown()
             thread.join()
     assert requests == ["/unassign", "/unassign"]
+
+
+def test_restart_inventory(tmp_path: Path) -> None:
+    cli = FakeCLI(tmp_path)
+    p = cli.provider
+    cli.sessions = f"[colab] Pruned stale m-s-old\n{EMPTY}\n"
+    assert p.list() == []
+    cli.sessions = f"[demo] {ENDPOINT} | Hardware: L4\n[?] m-s-other | Hardware: CPU"
+    assert p.inspect("missing").state is State.UNKNOWN
+    assert p.inspect("m-s-gone").state is State.ABSENT
+    with pytest.raises(ConnectionError):
+        p.release("missing")
+    assert p.list()[0].gpu_ids == ("0",)
+    assert p.inspect(ENDPOINT).gpu_info[0].model == "L4"
+    fresh = ColabProvider(runner=cli.run, colab_bin=BINARY)
+    assert fresh.release(ENDPOINT)
+    assert cli.calls[-1][-1] == "demo"
+    assert fresh.release("m-s-other")
+    assert cli.calls[-1][-1] == "m-s-other"
+    with pytest.raises(ValueError):
+        fresh.release("-invalid")
+
+
+def test_stop_miss(tmp_path: Path) -> None:
+    cli = FakeCLI(tmp_path)
+    cli.sessions = f"[demo] {ENDPOINT}"
+    cli.stop_miss = "active"
+    with pytest.raises(ConnectionError, match="lease still active"):
+        cli.provider.release(ENDPOINT)
+    assert cli.calls[-1][1] == "sessions"
+    cli.stop_miss = "gone"
+    assert cli.provider.release("demo")
+    assert cli.calls[-1][1] == "sessions"
+
+
+def test_reconcile(tmp_path: Path) -> None:
+    cli = FakeCLI(tmp_path)
+    request = "same-prefix-123/one"
+    cli.provider.acquire(request, HardwareRequirement())
+    fresh = ColabProvider(runner=cli.run, colab_bin=BINARY)
+    lease = fresh.reconcile(request)
+    assert (lease.lease_id, lease.request_id, lease.gpu_ids) == (
+        ENDPOINT,
+        request,
+        ("0",),
+    )
+    with pytest.raises(AllocationAmbiguousError):
+        fresh.reconcile("same-prefix-123/two")
+    cli.sessions = f"[?] {ENDPOINT}"
+    assert fresh.inspect("same-prefix").state is State.UNKNOWN
+    assert fresh.inspect(cli.calls[0][3]).state is State.RUNNING
+    with pytest.raises(AllocationAmbiguousError):
+        fresh.reconcile(request)
+
+
+@pytest.mark.parametrize(
+    ("product", "flag"),
+    [
+        ("Tesla T4", "T4"),
+        ("NVIDIA L4", "L4"),
+        ("g4", "G4"),
+        ("NVIDIA A100-SXM4-40GB", "A100"),
+        ("NVIDIA H100 80GB HBM3", "H100"),
+    ],
+)
+def test_products(tmp_path: Path, product: str, flag: str) -> None:
+    cli = FakeCLI(tmp_path)
+    cli.provider.acquire("abc", HardwareRequirement(gpu_model=product))
+    assert cli.calls[-1][-2:] == ["--gpu", flag]
+
+
+@pytest.mark.parametrize("product", ["CPU", "A100 H100", "T40", "L4L4"])
+def test_bad_products(product: str) -> None:
+    with pytest.raises(HardwareIncompatibleError):
+        ColabProvider().estimate_rate_per_hour(HardwareRequirement(gpu_model=product))
+
+
+def test_connect_errors_and_aliases(tmp_path: Path) -> None:
+    cli = FakeCLI(tmp_path)
+    cli.sessions = f"[demo] {ENDPOINT}"
+    p = cli.provider
+    for a, b in [("demo", ENDPOINT), (ENDPOINT, "demo")]:
+        p.connect(a, 8080)
+        p.disconnect(b)
+        assert not cli.tunnels[-1].path.exists()
+    with pytest.raises(ValueError):
+        p.connect("demo", True)
+    cli.ssh_error = "SSH refused"
+    with pytest.raises(ConnectionError):
+        p.connect("demo", 8080)
+    cli.error = "offline"
+    with pytest.raises(ConnectionError):
+        p.connect("demo", 8080)
+    with (
+        patch.object(
+            p, "_runner", side_effect=subprocess.TimeoutExpired("sessions", 1)
+        ),
+        pytest.raises(ConnectionError),
+    ):
+        p.connect("demo", 8080)
+    for path in ("", "x\0", "x\x1f", "x\x7f"):
+        with pytest.raises(ValueError):
+            _quoted(path)
+
+
+def test_stdin_errors(tmp_path: Path) -> None:
+    cli = FakeCLI(tmp_path)
+    secret = "private-token"
+    config = NodeBootstrapConfig(("python3",), {"TOKEN": secret})
+    for error in (
+        subprocess.TimeoutExpired(secret, 1),
+        subprocess.CalledProcessError(1, secret),
+        RuntimeError(secret),
+        CommandResult(1, stderr=secret),
+    ):
+        with patch.object(
+            cli.provider,
+            "_runner",
+            side_effect=[CommandResult(0, f"[demo] {ENDPOINT}"), error],
+        ) as runner:
+            with pytest.raises(RuntimeError) as exc:
+                cli.provider.bootstrap("demo", config)
+            assert secret not in str(exc.value) and exc.value.__context__ is None
+            argv, _, script = runner.call_args.args
+            assert secret not in str(argv) and secret in script
+    with patch("subprocess.run") as run:
+        _run(["python3", "-"], 2, secret)
+        assert run.call_args.kwargs["input"] == secret
+
+
+@pytest.mark.parametrize(
+    "addr",
+    [
+        "169.254.169.254:80",
+        "example.com:80",
+        "8.8.8.8:443",
+        "127.0.0.1:0",
+        "10.0.0.1:65536",
+        "::1:80",
+        "10.1.2.3:+80",
+    ],
+)
+def test_bad_addresses(tmp_path: Path, addr: str) -> None:
+    env = tmp_path / "env"
+    env.write_bytes(f"TBE_RUNTIME_ADDR={addr}".encode())
+    with patch("ml_orch.providers.compute.colab.build_opener") as opener:
+        assert not colab_self_release(env)
+        opener.assert_not_called()
+
+
+def test_callback() -> None:
+    with patch(
+        "ml_orch.providers.compute.colab.colab_self_release", side_effect=[False, True]
+    ):
+        with pytest.raises(RuntimeError, match="Colab self-release failed"):
+            colab_self_release_or_raise(object())
+        colab_self_release_or_raise()
+
+
+def test_node(tmp_path: Path) -> None:
+    from ml_orch.contracts.storage import StorageProxyPolicy
+    from ml_orch.node.storage_proxy import StorageProxyCore
+    from ml_orch.providers.storage.gdrive import GoogleDriveBackend
+
+    policy = StorageProxyPolicy(
+        "gdrive",
+        "{attempt_id}",
+        (str(tmp_path),),
+        "tracks/{track_id}/attempts/{attempt_id}",
+    )
+    raw = json.dumps(
+        {"client_id": "id", "client_secret": "secret", "refresh_token": "token"}
+    )
+    cfg = colab_node_bootstrap_config(
+        root_folder_id="folder", policy=policy, credentials_json=raw
+    )
+    assert "secret" not in str(cfg.command)
+    with (
+        patch.dict(
+            os.environ, cfg.env, ML_ORCH_ATTEMPT_ID="attempt", ML_ORCH_TRACK_ID="test"
+        ),
+        patch("ml_orch.node.runtime_service.RuntimeService") as service,
+    ):
+        run_colab_node()
+        assert "ML_ORCH_DRIVE_JSON" not in os.environ
+        proxy = service.call_args.args[1]
+        assert isinstance(proxy, StorageProxyCore) and isinstance(
+            proxy.backend, GoogleDriveBackend
+        )
+        assert proxy.policy.active_attempt_id == "attempt"
+        assert proxy.policy.remote_write_prefix == "tracks/test/attempts/attempt"
+        assert service.call_args.kwargs["supports_self_release"]
+        assert service.call_args.kwargs["on_terminal"] is colab_self_release_or_raise
+        service.return_value.http_server.assert_called_once_with(port=8080)
+        service.return_value.close.assert_called_once()
+    path = tmp_path / "credentials"
+    path.write_text(raw)
+    cfg = colab_node_bootstrap_config(
+        root_folder_id="folder", policy=policy, credentials_file=path
+    )
+    path.chmod(0o644)
+    with (
+        patch.dict(
+            os.environ, cfg.env, ML_ORCH_ATTEMPT_ID="attempt", ML_ORCH_TRACK_ID="test"
+        ),
+        pytest.raises(PermissionError),
+    ):
+        run_colab_node()
+    if os.name == "posix":
+        path.chmod(0o600)
+        with (
+            patch.dict(
+                os.environ,
+                cfg.env,
+                ML_ORCH_ATTEMPT_ID="attempt",
+                ML_ORCH_TRACK_ID="test",
+            ),
+            patch("ml_orch.node.runtime_service.RuntimeService"),
+        ):
+            run_colab_node()
+            assert not path.exists()
+
+
+def test_bad_usage(tmp_path: Path) -> None:
+    cli = FakeCLI(tmp_path)
+    for field in ("1393.83", "0.00"):
+        cli.usage = USAGE.replace(field, "1..2")
+        with pytest.raises(RuntimeError):
+            cli.provider.get_billing()
+
+
+def test_tunnel_timeout_cleanup(tmp_path: Path) -> None:
+    cli = FakeCLI(tmp_path)
+    cli.sessions = f"[demo] {ENDPOINT}"
+    provider = ColabProvider(
+        runner=cli.run,
+        spawner=cli.spawn,
+        colab_bin=BINARY,
+        key_path=cli.key,
+        timeout_s=0,
+    )
+    with pytest.raises(ConnectionError, match="did not become ready"):
+        provider.connect("demo", 8080)
+    assert cli.tunnels[0].code == 0 and not cli.tunnels[0].path.exists()
+
+
+def test_anonymous_stop_with_cached_alias(tmp_path: Path) -> None:
+    cli = FakeCLI(tmp_path)
+    cli.provider.acquire("abc", HardwareRequirement())
+    alias = cli.calls[0][3]
+    cli.sessions = f"[?] {ENDPOINT}"
+    assert cli.provider.release(alias)
+    assert cli.calls[-1] == [BINARY, "stop", "-s", ENDPOINT]
+    cli.sessions = f"[?] {ENDPOINT}"
+    assert cli.provider.inspect(alias).state is State.UNKNOWN

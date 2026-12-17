@@ -2,24 +2,26 @@
 
 from __future__ import annotations
 
-import base64
+import hashlib
+import ipaddress
 import json
 import math
 import os
 import re
 import socket
+import stat
 import subprocess
 import tempfile
 import time
 from builtins import list as List
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
-from http.client import HTTPException
+from dataclasses import dataclass, replace
+from http.client import HTTPException, HTTPMessage
 from pathlib import Path
 from threading import RLock
 from typing import IO, Protocol
 from urllib.error import HTTPError
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from ml_orch.contracts.compute import (
     AllocationCapabilities,
@@ -41,6 +43,7 @@ from ml_orch.contracts.errors import (
     HardwareIncompatibleError,
     UnsupportedCapabilityError,
 )
+from ml_orch.contracts.storage import StorageProxyPolicy
 
 _OWNER = ResourceOwnership.EPHEMERAL_OWNED
 _RATES = {"CPU": 0.08, "T4": 1.96, "L4": 4.82, "G4": 5.5, "A100": 13.08, "H100": 15.0}
@@ -76,15 +79,39 @@ def discover_tbe_runtime_addr(
     return None
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: HTTPMessage,
+        newurl: str,
+    ) -> None:
+        raise HTTPError(req.full_url, code, msg, headers, fp)
+
+
 def colab_self_release(
     environ_path: Path = Path("/proc/1/environ"), timeout_s: float = 10.0
 ) -> bool:
     addr = discover_tbe_runtime_addr(environ_path)
-    if not addr or not re.fullmatch(r"[\w.-]+:\d+", addr):
+    if not addr or not re.fullmatch(r"[0-9.]+:[0-9]{1,5}", addr):
         return False
     try:
+        host, port = addr.split(":")
+        ip = ipaddress.ip_address(host)
+        if not (
+            1 <= int(port) <= 65535
+            and ip.version == 4
+            and (ip.is_private or ip.is_loopback)
+            and not ip.is_link_local
+        ):
+            return False
         req = Request(f"http://{addr}/unassign", method="POST")
-        with build_opener(ProxyHandler({})).open(req, timeout=timeout_s) as response:
+        with build_opener(ProxyHandler({}), _NoRedirect()).open(
+            req, timeout=timeout_s
+        ) as response:
             return bool(response.status == 200)
     except HTTPError as exc:
         exc.close()
@@ -100,11 +127,14 @@ class CommandResult:
     stderr: str = ""
 
 
-def _run(argv: list[str], timeout: float) -> CommandResult:
+def _run(
+    argv: list[str], timeout: float, input_text: str | None = None
+) -> CommandResult:
     result = subprocess.run(
         argv,
         check=False,
-        stdin=subprocess.DEVNULL,
+        input=input_text,
+        stdin=subprocess.DEVNULL if input_text is None else None,
         capture_output=True,
         encoding="utf-8",
         errors="replace",
@@ -147,7 +177,7 @@ class _Tunnel:
         deadline = time.monotonic() + timeout
         while self.process.poll() is None:
             if time.monotonic() >= deadline:
-                raise TimeoutError("Colab SSH tunnel did not become ready")
+                raise ConnectionError("Colab SSH tunnel did not become ready")
             try:
                 with socket.create_connection(("127.0.0.1", port), timeout=0.2):
                     return
@@ -155,7 +185,9 @@ class _Tunnel:
                 time.sleep(0.05)
         errors.seek(0)
         detail = errors.read().decode(errors="replace").strip()
-        raise RuntimeError(_BUSY if "429" in detail else f"SSH exited: {detail}")
+        if re.search(r"\b429\b", detail):
+            raise RuntimeError(_BUSY)
+        raise ConnectionError(f"SSH exited: {detail}")
 
 
 def _session_name(name: str) -> str:
@@ -166,7 +198,7 @@ def _session_name(name: str) -> str:
 
 
 def _quoted(path: str) -> str:
-    if re.search(r'["\r\n%$`]', path):
+    if not path or re.search(r'["\x00-\x1f\x7f%$\x60]', path):
         raise ValueError("unsafe SSH config path")
     return '"' + path.replace("\\", "/") + '"'
 
@@ -193,8 +225,8 @@ def _ssh_config(binary: str, session: str, key: Path, force: bool) -> str:
 
 # Keep user input out of shell syntax. Popen reports exec failures synchronously.
 # A short grace period catches early crashes while allowing successful one-shots.
-_BOOTSTRAP = """import base64,json,os,subprocess,sys
-cmd,env,cwd=json.loads(base64.b64decode(sys.argv[1]))
+_BOOTSTRAP = """import json,os,subprocess,sys
+cmd,env,cwd=json.loads({payload})
 os.umask(0o077)
 with open('/tmp/ml-orch-node.log','ab') as log:
     p=subprocess.Popen(cmd,env={**os.environ,**env},cwd=cwd,start_new_session=True,
@@ -206,25 +238,41 @@ except subprocess.TimeoutExpired:
 """
 
 
-def _inventory(output: str) -> dict[str, str]:
-    if re.fullmatch(
-        r"(?:\[colab\] )?No active sessions found(?: on server)?\.?", output.strip()
-    ):
-        return {}
-    rows: dict[str, str] = {}
+def _inventory_details(output: str) -> dict[str, tuple[str, str]]:
+    rows: dict[str, tuple[str, str]] = {}
     for line in output.splitlines():
+        if line.startswith("[colab]") and re.search(
+            r"\b(?:prun\w*|stale)\b", line, re.IGNORECASE
+        ):
+            continue
         match = _ENDPOINT.search(line)
         if match:
             prefix = line[: match.start()].strip(" \t|")
             named = re.fullmatch(r"\[([^\]]+)\]", prefix)
             name = named[1] if named else prefix.partition(" ")[0]
             endpoint = match.group()
-            rows[endpoint] = name if name not in ("?", "colab", "Endpoint:") else ""
+            hardware = re.search(r"Hardware:\s*([^|]+)", line)
+            rows[endpoint] = (
+                name if name not in ("?", "colab", "Endpoint:") else "",
+                hardware[1].strip() if hardware else "",
+            )
         elif re.fullmatch(r"mlorch-[\w.-]+", line.strip()):
-            rows[line.strip()] = line.strip()
-    if not rows:
+            rows[line.strip()] = (line.strip(), "")
+    if not rows and not re.search(
+        r"^(?:\[colab\] )?No active sessions found(?: on server)?\.?$",
+        output.strip(),
+        re.MULTILINE,
+    ):
         raise RuntimeError("Unrecognized colab sessions output")
     return rows
+
+
+def _inventory(output: str) -> dict[str, str]:
+    return {ep: row[0] for ep, row in _inventory_details(output).items()}
+
+
+def _alias(request_id: str) -> str:
+    return "mlorch-" + hashlib.sha256(request_id.encode()).hexdigest()[:16]
 
 
 class ColabProvider:
@@ -235,7 +283,7 @@ class ColabProvider:
         colab_bin: str = "colab",
         ssh_bin: str = "ssh",
         key_path: Path | None = None,
-        runner: Callable[[List[str], float], CommandResult] = _run,
+        runner: Callable[..., CommandResult] = _run,
         spawner: Callable[[List[str], IO[bytes]], TunnelProcess] = _spawn,
         rates: Mapping[str, float] | None = None,
         high_mem_multiplier: float = 2.0,
@@ -281,14 +329,10 @@ class ColabProvider:
         )
         if result.returncode:
             detail = (result.stderr or result.stdout).strip()
-            if args[0] == "stop" and re.search(
-                r"Session .*not found|No active sessions|already stopped",
-                detail,
-                re.IGNORECASE,
-            ):
-                return result
             raise RuntimeError(
-                _BUSY if "429" in detail else f"colab {args[0]} failed: {detail}"
+                _BUSY
+                if re.search(r"\b429\b", detail)
+                else f"colab {args[0]} failed: {detail}"
             )
         return result
 
@@ -296,9 +340,12 @@ class ColabProvider:
     def _hardware(hw: HardwareRequirement) -> tuple[str, bool]:
         if hw.requires_cgroup_v2_isolation:
             raise UnsupportedCapabilityError("Colab cannot create cgroup v2 subgroups")
-        model = (hw.gpu_model or "T4").upper() if hw.gpu_count else "CPU"
-        if hw.gpu_count > 1 or model not in _RATES or (hw.gpu_count and model == "CPU"):
+        models = re.findall(
+            r"\b(?:T4|L4|G4|A100|H100)\b", (hw.gpu_model or "T4").upper()
+        )
+        if hw.gpu_count > 1 or (hw.gpu_count and len(models) != 1):
             raise HardwareIncompatibleError("Colab supports CPU or one supported GPU")
+        model = models[0] if hw.gpu_count else "CPU"
         return model, hw.min_ram_bytes >= 20 * 2**30
 
     def estimate_rate_per_hour(self, hw_req: HardwareRequirement) -> float:
@@ -307,7 +354,7 @@ class ColabProvider:
 
     def acquire(self, request_id: str, hw_req: HardwareRequirement) -> LeaseDescriptor:
         model, high = self._hardware(hw_req)
-        name = _session_name(f"mlorch-{request_id[:12]}")
+        name = _alias(request_id)
         args = ["new", "-s", name]
         if hw_req.gpu_count:
             args.extend(["--gpu", model])
@@ -332,57 +379,113 @@ class ColabProvider:
                 time.time() + 86400,
             )
 
+    def _rows(self) -> dict[str, tuple[str, str]]:
+        rows = _inventory_details(self._call("sessions").stdout)
+        for endpoint, (name, _) in rows.items():
+            if name:
+                self._sessions[endpoint] = name
+        return rows
+
+    def _resolve(self, lease_id: str, rows: dict[str, tuple[str, str]]) -> str | None:
+        if lease_id in rows:
+            return lease_id
+        for endpoint, (alias, _) in rows.items():
+            if alias == lease_id:
+                return endpoint
+        for endpoint, (alias, _) in rows.items():
+            if not alias and self._sessions.get(endpoint) == lease_id:
+                return endpoint
+        # A name-only listing has no endpoint to compare with the cached ID.
+        cached = self._sessions.get(lease_id)
+        if cached and cached in rows and rows[cached][0] == cached:
+            return cached
+        if not lease_id.startswith("m-s-") and any(
+            not name for name, _ in rows.values()
+        ):
+            raise ConnectionError("Anonymous Colab session may still be active")
+        return None
+
+    def _descriptor(
+        self, endpoint: str, row: tuple[str, str], request_id: str | None = None
+    ) -> LeaseDescriptor:
+        alias, hardware = row
+        name = alias or self._sessions.get(endpoint, "")
+        key = name if name in self._models else endpoint
+        model = hardware or self._models.get(key, "CPU")
+        return LeaseDescriptor(
+            key, request_id, "colab", _OWNER, ("0",) if model.upper() != "CPU" else ()
+        )
+
     def list(self) -> List[LeaseDescriptor]:
         with self._lock:
-            rows = _inventory(self._call("sessions").stdout)
-            leases = []
-            for endpoint, name in rows.items():
-                if name:
-                    self._sessions[endpoint] = name
-                # Some CLI releases only print Session READY on allocation.
-                key = name if name in self._models else endpoint
-                gpu = self._models.get(key, "CPU") != "CPU"
-                leases.append(
-                    LeaseDescriptor(key, None, "colab", _OWNER, ("0",) if gpu else ())
-                )
-            return leases
+            return [self._descriptor(ep, row) for ep, row in self._rows().items()]
 
     def inspect(self, lease_id: str) -> LeaseInspection:
         with self._lock:
             try:
-                leases = self.list()
+                rows = self._rows()
+                endpoint = self._resolve(lease_id, rows)
             except (OSError, subprocess.SubprocessError, RuntimeError):
                 return LeaseInspection(
                     lease_id, ProviderInstanceState.UNKNOWN, time.time()
                 )
-            for lease in leases:
-                key = lease.lease_id
-                if (
-                    lease_id == key
-                    or self._sessions.get(key) == lease_id
-                    or self._sessions.get(lease_id) == key
-                ):
-                    # CLI inventory gives no live VRAM measurement. Healthz verifies it.
-                    info = tuple(
-                        GPUInfo(i, self._models[key], 0, True) for i in lease.gpu_ids
-                    )
-                    return LeaseInspection(
-                        lease_id, ProviderInstanceState.RUNNING, time.time(), info
-                    )
-            return LeaseInspection(lease_id, ProviderInstanceState.ABSENT, time.time())
+            if endpoint is None:
+                return LeaseInspection(
+                    lease_id, ProviderInstanceState.ABSENT, time.time()
+                )
+            lease = self._descriptor(endpoint, rows[endpoint])
+            model = rows[endpoint][1] or self._models.get(lease.lease_id, "CPU")
+            info = tuple(GPUInfo(i, model, 0, True) for i in lease.gpu_ids)
+            return LeaseInspection(
+                lease_id, ProviderInstanceState.RUNNING, time.time(), info
+            )
 
-    def reconcile(self, request_id: str) -> LeaseDescriptor | None:
-        raise AllocationAmbiguousError(request_id)
+    def reconcile(self, request_id: str) -> LeaseDescriptor:
+        name = _alias(request_id)
+        with self._lock:
+            try:
+                rows = self._rows()
+            except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+                raise AllocationAmbiguousError(request_id) from exc
+            matches = [ep for ep, row in rows.items() if row[0] == name]
+            if len(matches) != 1:
+                raise AllocationAmbiguousError(request_id)
+            return self._descriptor(matches[0], rows[matches[0]], request_id)
 
     def release(self, lease_id: str) -> bool:
+        _session_name(lease_id)
         with self._lock:
             self.disconnect(lease_id)
-            self._call("stop", "-s", lease_id)
-            session = self._sessions.get(lease_id, lease_id)
-            for endpoint, name in tuple(self._sessions.items()):
+            rows = self._rows()
+            endpoint = self._resolve(lease_id, rows)
+            if endpoint:
+                alias = rows[endpoint][0]
+                self.disconnect(endpoint)
+                if alias:
+                    self.disconnect(alias)
+                try:
+                    self._call("stop", "-s", _session_name(alias or endpoint))
+                except RuntimeError as exc:
+                    if not re.search(
+                        r"Session .*not found|No active sessions|already stopped",
+                        str(exc),
+                        re.IGNORECASE,
+                    ):
+                        raise
+                    current = self._rows()
+                    if (
+                        endpoint in current
+                        or self._resolve(lease_id, current)
+                        or (alias and any(row[0] == alias for row in current.values()))
+                    ):
+                        raise ConnectionError(
+                            "Colab stop failed: lease still active"
+                        ) from exc
+            session = self._sessions.get(endpoint or lease_id, lease_id)
+            for ep, name in tuple(self._sessions.items()):
                 if name == session:
-                    self._sessions.pop(endpoint)
-                    self._models.pop(endpoint, None)
+                    self._sessions.pop(ep)
+                    self._models.pop(ep, None)
             self._models.pop(session, None)
             return True
 
@@ -390,37 +493,57 @@ class ColabProvider:
         # Proxy mode auto-creates a VM when -s is unknown. Check the current
         # local alias before handing a potentially stale name to the CLI.
         _session_name(lease_id)
-        rows = _inventory(self._call("sessions").stdout)
-        name = rows.get(lease_id) or (lease_id if lease_id in rows.values() else "")
+        rows = self._rows()
+        endpoint = self._resolve(lease_id, rows)
+        name = rows[endpoint][0] if endpoint else ""
         if not name:
-            raise RuntimeError("No active local Colab session for lease")
-        if lease_id != name:
-            self._sessions[lease_id] = name
+            raise ConnectionError("No active local Colab session for lease")
         return _session_name(name)
 
     def bootstrap(self, lease_id: str, config: NodeBootstrapConfig) -> None:
         payload = json.dumps([config.command, dict(config.env), config.working_dir])
-        encoded = base64.b64encode(payload.encode()).decode()
-        script = base64.b64encode(_BOOTSTRAP.encode()).decode()
-        command = f"""python3 -c "import base64;exec(base64.b64decode('{script}'))" {encoded}"""
+        script = _BOOTSTRAP.replace("{payload}", repr(payload))
         with self._lock:
-            session = self._session(lease_id)
-            self.disconnect(lease_id)
-            self._call(
-                "ssh",
-                "-s",
-                session,
-                "--force",
-                "-i",
-                str(self._key()),
-                "--",
-                command,
-                timeout=config.startup_timeout_s,
-            )
+            try:
+                session = self._session(lease_id)
+                self.disconnect(lease_id)
+                result = self._runner(
+                    [
+                        self._binary,
+                        "ssh",
+                        "-s",
+                        session,
+                        "--force",
+                        "-i",
+                        str(self._key()),
+                        "--",
+                        "python3",
+                        "-",
+                    ],
+                    config.startup_timeout_s,
+                    script,
+                )
+                if not result.returncode:
+                    return
+            except (OSError, subprocess.SubprocessError, RuntimeError):
+                # CLI errors may include an echo of stdin. Discard the exception chain.
+                pass
+            raise RuntimeError("Colab bootstrap failed")
 
     def connect(self, lease_id: str, remote_port: int, *, force: bool = False) -> str:
-        if not 1 <= remote_port <= 65535:
+        if type(remote_port) is not int or not 1 <= remote_port <= 65535:
             raise ValueError("invalid remote port")
+        _session_name(lease_id)
+        try:
+            return self._connect(lease_id, remote_port, force)
+        except RuntimeError as exc:
+            if str(exc) == _BUSY:
+                raise
+            raise ConnectionError(str(exc)) from exc
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            raise ConnectionError(str(exc)) from exc
+
+    def _connect(self, lease_id: str, remote_port: int, force: bool) -> str:
         with self._lock:
             old = self._tunnels.get(self._sessions.get(lease_id, lease_id))
             if old and not force and old.process.poll() is None:
@@ -479,10 +602,109 @@ class ColabProvider:
         active = re.search(r"Active assignments:\s*(\d+)", output)
         if not (balance and rate and active):
             raise RuntimeError("Unrecognized colab usage output")
+        try:
+            amount, hourly, count = float(balance[1]), float(rate[1]), int(active[1])
+            if not math.isfinite(amount) or not math.isfinite(hourly):
+                raise ValueError
+        except ValueError:
+            raise RuntimeError("Unrecognized colab usage output") from None
         return BillingSnapshot(
             BillingUnit.CU,
-            float(balance[1]),
-            float(rate[1]),
+            amount,
+            hourly,
             time.time(),
-            int(active[1]),
+            count,
         )
+
+
+def colab_self_release_or_raise(_state: object = None) -> None:
+    if not colab_self_release():
+        raise RuntimeError("Colab self-release failed")
+
+
+def colab_node_bootstrap_config(
+    *,
+    root_folder_id: str,
+    policy: StorageProxyPolicy,
+    credentials_json: str | None = None,
+    credentials_file: Path | None = None,
+    state_dir: Path = Path("/content/ml-orch"),
+    port: int = 8080,
+) -> NodeBootstrapConfig:
+    """Use GoogleDriveCredentials JSON inline or a single-use file on the VM.
+
+    For a reusable target, set policy.active_attempt_id to "{attempt_id}" and
+    remote_write_prefix to "tracks/{track_id}/attempts/{attempt_id}". The node
+    fills these from the controller's environment before starting the service.
+    """
+    if (credentials_json is None) == (credentials_file is None):
+        raise ValueError("provide exactly one OAuth credential source")
+    env = {
+        "ML_ORCH_DRIVE_FOLDER": root_folder_id,
+        "ML_ORCH_STORAGE_POLICY": policy.to_json().decode(),
+        "ML_ORCH_STATE_DIR": str(state_dir),
+        "ML_ORCH_PORT": str(port),
+    }
+    if credentials_json is not None:
+        env["ML_ORCH_DRIVE_JSON"] = credentials_json
+    else:
+        env["ML_ORCH_DRIVE_FILE"] = str(credentials_file)
+    return NodeBootstrapConfig(
+        ("python3", "-m", "ml_orch.providers.compute.colab"), env
+    )
+
+
+def run_colab_node() -> None:
+    from ml_orch.node.runtime_service import RuntimeService
+    from ml_orch.node.storage_proxy import StorageProxyCore
+    from ml_orch.providers.storage.gdrive import (
+        GoogleDriveBackend,
+        GoogleDriveCredentials,
+    )
+
+    raw = os.environ.pop("ML_ORCH_DRIVE_JSON", None)
+    filename = os.environ.pop("ML_ORCH_DRIVE_FILE", None)
+    if filename:
+        path = Path(filename)
+        with path.open("rb") as stream:
+            mode = os.fstat(stream.fileno()).st_mode
+            if not stat.S_ISREG(mode) or stat.S_IMODE(mode) != 0o600:
+                raise PermissionError("OAuth file must be a regular 0600 file")
+            path.unlink()
+            raw = stream.read().decode()
+    if not raw:
+        raise ValueError("missing Drive credentials")
+    try:
+        credentials = GoogleDriveCredentials(**json.loads(raw))
+    except (TypeError, ValueError):
+        raise ValueError("invalid Drive credentials") from None
+    policy = StorageProxyPolicy.from_json(os.environ["ML_ORCH_STORAGE_POLICY"])
+    if policy.active_attempt_id == "{attempt_id}":
+        attempt = os.environ["ML_ORCH_ATTEMPT_ID"]
+        prefix = policy.remote_write_prefix.replace(
+            "{track_id}", os.environ["ML_ORCH_TRACK_ID"]
+        ).replace("{attempt_id}", attempt)
+        policy = replace(policy, active_attempt_id=attempt, remote_write_prefix=prefix)
+    elif (
+        os.environ.get("ML_ORCH_ATTEMPT_ID", policy.active_attempt_id)
+        != policy.active_attempt_id
+    ):
+        raise ValueError("storage policy does not match controller attempt")
+    backend = GoogleDriveBackend(credentials, os.environ["ML_ORCH_DRIVE_FOLDER"])
+    service = RuntimeService(
+        Path(os.environ["ML_ORCH_STATE_DIR"]),
+        StorageProxyCore(backend, policy),
+        expected_attempt_id=policy.active_attempt_id,
+        remote_prefix=policy.remote_write_prefix,
+        supports_self_release=True,
+        on_terminal=colab_self_release_or_raise,
+    )
+    try:
+        with service.http_server(port=int(os.environ["ML_ORCH_PORT"])) as server:
+            server.serve_forever()
+    finally:
+        service.close()
+
+
+if __name__ == "__main__":
+    run_colab_node()
