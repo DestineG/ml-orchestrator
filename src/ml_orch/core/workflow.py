@@ -354,6 +354,36 @@ class WorkflowEngine:
                 os.close(fd)
         self._journal = journal
 
+    @contextmanager
+    def _wf_lock(self, workflow_id: str) -> Iterator[None]:
+        locks_dir = self.path.parent / "locks"
+        locks_dir.mkdir(parents=True, exist_ok=True)
+        lock_file = locks_dir / (
+            "wf_" + hashlib.sha256(workflow_id.encode("utf-8")).hexdigest()[:32] + ".lock"
+        )
+        with (
+            self.service.store.mutex(str(self.path), workflow_id),
+            lock_file.open("a+b") as handle,
+        ):
+            handle.seek(0)
+            if sys.platform == "win32":
+                while True:
+                    try:
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.01)
+            else:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if sys.platform == "win32":
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+
     def _save(
         self, wf: WorkflowState, nodes: Mapping[str, NodeState], *, stop: bool = False
     ) -> WorkflowState:
@@ -746,6 +776,8 @@ class WorkflowEngine:
                 continue
             except OSError:
                 return wf
+            except GenerationConflictError:
+                raise
             except (ValueError, KeyError, MlOrchError) as exc:
                 if (
                     isinstance(exc, MlOrchError)
@@ -792,7 +824,11 @@ class WorkflowEngine:
             lease = self.service.reconciler.reconcile_allocation(lease.request_id)
         if lease.state is LeaseState.ALLOCATING:
             self._stop_node(state)
-        elif lease.state is LeaseState.BOOTSTRAPPING:
+        elif lease.state is LeaseState.BOOTSTRAPPING or (
+            lease.state is LeaseState.OCCUPIED
+            and not attempt.start_accepted
+            and attempt.start_intent is None
+        ):
             attempt.require_active_on(lease)
             store.save(
                 attempt=replace(attempt, state=AttemptState.STOPPED),
@@ -903,7 +939,7 @@ class WorkflowEngine:
         return self._save(wf, nodes)
 
     def tick_workflow(self, workflow_id: str) -> WorkflowState:
-        with self.service.store.mutex(str(self.path), workflow_id):
+        with self._wf_lock(workflow_id):
             wf = self.get_workflow_state(workflow_id)
             for request_id in self._pending_releases(wf):
                 try:
@@ -915,7 +951,7 @@ class WorkflowEngine:
             return self._tick(wf)
 
     def stop_workflow(self, workflow_id: str) -> WorkflowState:
-        with self.service.store.mutex(str(self.path), workflow_id):
+        with self._wf_lock(workflow_id):
             wf = self.get_workflow_state(workflow_id)
             if wf.status not in (WorkflowStatus.PENDING, WorkflowStatus.RUNNING):
                 return wf

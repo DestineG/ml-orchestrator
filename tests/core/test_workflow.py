@@ -794,3 +794,61 @@ def test_advisor_waits_for_reattachment(rig: Rig) -> None:
     restarted.add_target(service.resolve("b"))
     restarted.register_inputs(rig.spec.compute_spec_sha256(), rig.code, target_id="b")
     assert engine.tick_workflow(key).status is WorkflowStatus.RUNNING
+
+
+def test_stop_cancels_occupied_before_start_intent_without_launch(rig: Rig) -> None:
+    service = rig.service
+    engine = WorkflowEngine(service)
+    key = engine.submit_workflow(WorkflowSpec((root(rig),))).workflow_id
+    with patch.object(service, "_launch", side_effect=OSError("crash before start")):
+        engine.tick_workflow(key)
+    node = engine.get_workflow_state(key).nodes["root"]
+    assert node.track_id and node.attempt_id
+    with service.store.lock:
+        d = service.store.data
+        attempt = d.attempts[node.attempt_id]
+        lease = d.leases[attempt.request_id or ""]
+        desc = rig.provider.acquire(lease.request_id, rig.spec.hardware)
+        occupied = replace(
+            lease,
+            descriptor=desc,
+            state=LeaseState.OCCUPIED,
+        )
+        service.store.commit(
+            replace(
+                d,
+                leases={**d.leases, lease.request_id: occupied},
+                attempts={
+                    **d.attempts,
+                    attempt.attempt_id: replace(
+                        attempt, start_accepted=False, start_intent=None
+                    ),
+                },
+            )
+        )
+    assert not rig.starts
+    stopped = engine.stop_workflow(key)
+    assert stopped.status is WorkflowStatus.STOPPED
+    assert stopped.nodes["root"].status is NodeStatus.STOPPED
+    assert not rig.starts
+    assert service.store.current(node.track_id)[2].state is LeaseState.RELEASED
+
+
+def test_bridge_conflict_raises_instead_of_failing_node(rig: Rig) -> None:
+    from ml_orch.contracts.errors import GenerationConflictError
+
+    service, _, _ = setup_targets(rig)
+    engine = WorkflowEngine(service)
+    key = engine.submit_workflow(
+        WorkflowSpec((replace(root(rig), target_id="a"),))
+    ).workflow_id
+    with (
+        patch.object(
+            engine,
+            "_prepare",
+            side_effect=GenerationConflictError("bridge receipt changed"),
+        ),
+        pytest.raises(GenerationConflictError),
+    ):
+        engine.tick_workflow(key)
+    assert engine.get_workflow_state(key).nodes["root"].status is NodeStatus.PENDING
