@@ -15,8 +15,8 @@ import tarfile
 import tempfile
 import threading
 import time
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path, PureWindowsPath
 from typing import Any, TypeVar
 from urllib.parse import unquote
@@ -75,6 +75,29 @@ def _tree(root: Path) -> dict[Path, FileMutationFence | None]:
     return files
 
 
+@contextmanager
+def _parent(path: Path, *, create: bool = False) -> Iterator[int]:
+    if sys.platform == "win32":
+        raise NotImplementedError("POSIX only")
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    parent = os.open(path.anchor, flags)
+    try:
+        for component in path.parts[1:-1]:
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(component, dir_fd=parent)
+            child = os.open(component, flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        yield parent
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise PathSecurityError("unsafe component") from exc
+        raise
+    finally:
+        os.close(parent)
+
+
 def _open(path: Path) -> int:
     named = path.lstat()
     if not stat.S_ISREG(named.st_mode):
@@ -82,22 +105,10 @@ def _open(path: Path) -> int:
     if sys.platform == "win32":
         fd = os.open(path, os.O_RDONLY | os.O_BINARY)
     else:
-        flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
-        parent = os.open(path.anchor, flags)
-        try:
-            for component in path.parts[1:-1]:
-                child = os.open(component, flags, dir_fd=parent)
-                os.close(parent)
-                parent = child
+        with _parent(path) as parent:
             fd = os.open(
                 path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent
             )
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                raise PathSecurityError("unsafe component") from exc
-            raise
-        finally:
-            os.close(parent)
     if not os.path.samestat(named, os.fstat(fd)):
         os.close(fd)
         raise StorageIntegrityError("local mutation: replaced")
@@ -148,7 +159,7 @@ def _extract(source: Path, dest: Path) -> None:
             ):
                 raise PathSecurityError("unsafe archive member")
             output = dest / name
-            if not output.resolve().is_relative_to(dest):
+            if not output.resolve().is_relative_to(dest.resolve()):
                 raise PathSecurityError()
             if member.isdir():
                 output.mkdir(parents=True, exist_ok=True)
@@ -281,7 +292,6 @@ class StorageProxyCore:
         self, r: UploadRequest, tmp: Path, digest: str, check: Callable[[], None]
     ) -> UploadResponse:
         size = tmp.stat().st_size
-        created = True
         try:
             ref = self.backend.put_file(
                 str(tmp), r.uri, object_id=r.object_id, packaging=r.packaging
@@ -298,27 +308,21 @@ class StorageProxyCore:
                 or existing.packaging != r.packaging
             ):
                 raise
-            created = False
             ref = existing
+        # Successful puts can reuse committed keys. Only a manifest publishes a ref.
         try:
-            try:
-                check()
-            except (StorageIntegrityError, FileNotFoundError) as exc:
-                raise StorageIntegrityError("local mutation: source changed") from exc
-            if (
-                ref.backend != self.policy.backend_name
-                or (r.object_id is not None and ref.object_id != r.object_id)
-                or ref.packaging != r.packaging
-                or ref.sha256 != digest
-                or ref.size != size
-                or ref.uri != r.uri
-            ):
-                raise StorageIntegrityError()
-        except Exception:
-            if created:
-                with suppress(OSError, MlOrchError):
-                    self.backend.delete(ref)
-            raise
+            check()
+        except (StorageIntegrityError, FileNotFoundError) as exc:
+            raise StorageIntegrityError("local mutation: source changed") from exc
+        if (
+            ref.backend != self.policy.backend_name
+            or (r.object_id is not None and ref.object_id != r.object_id)
+            or ref.packaging != r.packaging
+            or ref.sha256 != digest
+            or ref.size != size
+            or ref.uri != r.uri
+        ):
+            raise StorageIntegrityError()
         return UploadResponse(ref)
 
     def download(self, request: DownloadRequest) -> DownloadResponse:
@@ -335,9 +339,9 @@ class StorageProxyCore:
         actual = self.backend.head(ref.object_id)
         if actual is None or actual.uri != ref.uri:
             raise PathSecurityError("unverified object identity")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=dest.parent) as folder:
-            tmp = Path(folder) / "data"
+
+        def stage(folder: Path) -> Path:
+            tmp = folder / "data"
             self.backend.get_file(ref, str(tmp))
             if _hash(tmp) != ref.sha256 or tmp.stat().st_size != ref.size:
                 raise StorageIntegrityError()
@@ -346,7 +350,25 @@ class StorageProxyCore:
                 tree.mkdir()
                 _extract(tmp, tree)
                 tmp = tree
-            os.replace(tmp, dest)
+            return tmp
+
+        if sys.platform == "win32":
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=dest.parent) as folder:
+                os.replace(stage(Path(folder)), dest)
+        else:
+            # Path-only backends need a stable name for the pinned directory.
+            with _parent(dest, create=True) as parent:
+                base = Path("/proc/self/fd" if sys.platform == "linux" else "/dev/fd")
+                pinned = base / str(parent)
+                with tempfile.TemporaryDirectory(dir=pinned) as folder:
+                    source = stage(Path(folder))
+                    os.replace(
+                        source.relative_to(pinned),
+                        dest.name,
+                        src_dir_fd=parent,
+                        dst_dir_fd=parent,
+                    )
         return DownloadResponse(r.local_path, ref.sha256)
 
     def commit_manifest(self, request: CommitManifestRequest) -> CommitManifestResponse:
@@ -526,7 +548,7 @@ class UnixSocketStorageProxyServer:
 
 
 class UnixSocketStorageProxyClient:
-    def __init__(self, path: Path | str, timeout_s: float = 30.0):
+    def __init__(self, path: Path | str, timeout_s: float = 120.0):
         self.timeout_s = timeout_s
         self.path = str(path)
 

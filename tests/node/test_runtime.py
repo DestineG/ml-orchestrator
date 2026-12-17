@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import errno
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -18,7 +20,11 @@ from ml_orch.contracts import Message
 from ml_orch.contracts.compute import GPUInfo
 from ml_orch.contracts.enums import AttemptState as State
 from ml_orch.contracts.enums import IsolationMode, ManifestKind
-from ml_orch.contracts.errors import PolicyFrozenError, StorageIntegrityError
+from ml_orch.contracts.errors import (
+    GenerationConflictError,
+    PolicyFrozenError,
+    StorageIntegrityError,
+)
 from ml_orch.contracts.runtime_api import (
     GenerationFence,
     HealthzResponse,
@@ -41,6 +47,7 @@ from ml_orch.contracts.storage import (
     UploadRequest,
     UploadResponse,
 )
+from ml_orch.node import job_supervisor
 from ml_orch.node.runtime_service import RingLogBuffer, RuntimeService
 from ml_orch.node.storage_proxy import StorageProxyCore
 from ml_orch.providers.storage.local_dir import (
@@ -574,7 +581,8 @@ def test_log_and_health(tmp_path: Path) -> None:
         svc.close()
 
 
-def test_cli(tmp_path: Path) -> None:
+@pytest.mark.parametrize("binding", ["valid", "mismatch", "expired"])
+def test_cli(tmp_path: Path, binding: str) -> None:
     _, backend, request = setup_job(tmp_path, SUCCESS)
     with subprocess.Popen(
         [
@@ -588,6 +596,14 @@ def test_cli(tmp_path: Path) -> None:
             "--storage-root",
             str(tmp_path / "store"),
         ],
+        env=dict(
+            os.environ,
+            ML_ORCH_LEASE_ID="other" if binding == "mismatch" else F.lease_id,
+            ML_ORCH_LEASE_EXPIRES_AT_S=str(
+                time.time() + (-1 if binding == "expired" else 60)
+            ),
+            ML_ORCH_ISOLATION_MODE="CGROUP_V2",
+        ),
         stdout=subprocess.PIPE,
     ) as proc:
         try:
@@ -595,11 +611,19 @@ def test_cli(tmp_path: Path) -> None:
             port = int(proc.stdout.readline().split(b":")[-1])
             conn = HTTPConnection("127.0.0.1", port, timeout=5)
             conn.request("GET", "/healthz")
-            HealthzResponse.from_json(conn.getresponse().read()).require_compatible()
+            health = HealthzResponse.from_json(conn.getresponse().read())
+            health.require_compatible()
+            assert health.isolation_mode == IsolationMode.CGROUP_V2
             conn.request(
                 "POST", "/jobs", request.body.to_json(), {"Idempotency-Key": "cli"}
             )
             response = conn.getresponse()
+            if binding != "valid":
+                assert response.status == 409
+                response.read()
+                conn.close()
+                assert not (tmp_path / "node" / "runtime_wal.json").exists()
+                return
             assert response.status == 202
             response.read()
             conn.close()
@@ -708,8 +732,193 @@ def test_gpu_visibility(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert _gpu_probe() == (GPUInfo("1", "B", 20 * 1048576, True),)
 
+    monkeypatch.setenv("ML_ORCH_GPU_IDS", "0")
+    assert _gpu_probe() == (GPUInfo("0", "A", 10 * 1048576, True),)
+    monkeypatch.setenv("ML_ORCH_GPU_IDS", "0,9")
+    assert _gpu_probe() == ()
+
     def unavailable(*a: Any, **kw: Any) -> str:
         raise FileNotFoundError()
 
     monkeypatch.setattr(subprocess, "check_output", unavailable)
     assert _gpu_probe() == ()
+
+
+def test_control_disk_full(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ml_orch.node import runtime_service
+
+    proxy, _, req = setup_job(tmp_path)
+    svc = RuntimeService(tmp_path / "node", proxy, poll_interval_s=0.02)
+    write = job_supervisor.atomic_write
+    full = threading.Event()
+
+    def fail(path: Path, data: bytes) -> None:
+        if path == svc.wal_path and full.is_set():
+            raise OSError(errno.ENOSPC, "full")
+        write(path, data)
+
+    monkeypatch.setattr(runtime_service, "atomic_write", fail)
+    svc.start_job(req)
+    try:
+        wait(lambda: svc.state == State.RUNNING and svc.wal["committed"])
+        full.set()
+        (svc.work / "ckpt" / "ckpt.2.pt").write_bytes(b"next")
+        wait(lambda: (svc.work / "stop").exists())
+        assert (svc.work / "emergency").read_bytes() == b"1"
+        wait(lambda: not svc._alive())
+        assert svc._thread and svc._thread.is_alive()
+        full.clear()
+        wait(lambda: svc.state == State.STOPPED)
+    finally:
+        svc.close()
+
+
+def test_download_and_checkpoint_clocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy, _, req = setup_job(
+        tmp_path,
+        SCRIPT.replace(
+            '(ckpt/"ckpt.1.pt").write_bytes(b"abc")',
+            'for n in range(8): (ckpt/f"ckpt.{n}.pt").write_bytes(b"abc")',
+        ),
+    )
+    download, upload = proxy.download, proxy.upload
+
+    def slow(request: DownloadRequest) -> DownloadResponse:
+        time.sleep(0.5)
+        return download(request)
+
+    def steady(request: UploadRequest) -> UploadResponse:
+        time.sleep(0.06)
+        return upload(request)
+
+    monkeypatch.setattr(proxy, "download", slow)
+    monkeypatch.setattr(proxy, "upload", steady)
+    svc = RuntimeService(
+        tmp_path / "node", proxy, storage_failure_tolerance_s=0.2, poll_interval_s=0.02
+    )
+    svc.start_job(req)
+    try:
+        wait(lambda: svc.state == State.STOPPED)
+        assert not svc.wal["early"] and svc.wal["stop_reason"] == "storage_drain"
+        assert len(svc.wal["committed"]) == 8
+        assert svc.oldest_uncommitted_mono_s is None
+    finally:
+        svc.close()
+
+
+def test_recovery_binding_and_input_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy, _, req = setup_job(tmp_path, SUCCESS)
+    root = tmp_path / "node"
+    svc = RuntimeService(root, proxy)
+    monkeypatch.setattr(svc, "_start_runner", lambda: None)
+    svc.start_job(req)
+    save = svc._save
+
+    def interrupt(**changes: Any) -> None:
+        if changes.get("state") == State.STARTING:
+            raise InterruptedError()
+        save(**changes)
+
+    monkeypatch.setattr(svc, "_save", interrupt)
+    with pytest.raises(InterruptedError):
+        svc._prepare()
+    svc.close()
+    ref = req.body.code_ref
+    assert svc.wal["verified_inputs"]["code/train.py"] == {
+        "size": ref.size,
+        "sha256": ref.sha256,
+    }
+    code = svc.work / "code" / "train.py"
+    code.write_bytes(b"x" * ref.size)
+    for key, bad in (
+        ("TRACK_ID", "bad"),
+        ("ATTEMPT_ID", "bad"),
+        ("GENERATION", "2"),
+        ("LEASE_ID", "bad"),
+    ):
+        with monkeypatch.context() as env:
+            env.setenv("ML_ORCH_" + key, bad)
+            with pytest.raises(GenerationConflictError):
+                RuntimeService(root, proxy)
+    recovered = RuntimeService(root, proxy)
+    try:
+        wait(lambda: recovered.state == State.SUCCEEDED)
+        assert code.read_bytes() == (tmp_path / "train.py").read_bytes()
+    finally:
+        recovered.close()
+
+
+def test_release_obligation(tmp_path: Path) -> None:
+    proxy, _, req = setup_job(tmp_path, SUCCESS)
+    root = tmp_path / "node"
+    calls: list[State] = []
+
+    def fail(state: State) -> None:
+        calls.append(state)
+        raise TimeoutError()
+
+    svc = RuntimeService(root, proxy, supports_self_release=True, on_terminal=fail)
+    svc.start_job(req)
+    wait(lambda: calls)
+    svc.close()
+    assert svc.wal["release_pending"] and not svc.wal["release_done"]
+    released: list[State] = []
+    for _ in range(2):
+        recovered = RuntimeService(
+            root, proxy, supports_self_release=True, on_terminal=released.append
+        )
+        recovered.close()
+        assert recovered.wal["release_done"] and not recovered.wal["release_pending"]
+    assert released == [State.SUCCEEDED]
+
+
+def test_stop_wins_claim_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ml_orch.node import runtime_service
+
+    proxy, _, req = setup_job(tmp_path, "open('launched','w').close()")
+    svc = RuntimeService(tmp_path / "node", proxy)
+    monkeypatch.setattr(svc, "_start_runner", lambda: None)
+    monkeypatch.setattr(svc, "_launch", lambda: None)
+    svc.start_job(req)
+    svc._prepare()
+    write = job_supervisor.atomic_write
+    entered, resume = threading.Event(), threading.Event()
+
+    def pause(path: Path, data: bytes) -> None:
+        if path == svc.wal_path and json.loads(data)["stop_requested"]:
+            entered.set()
+            assert resume.wait(6)
+        write(path, data)
+
+    monkeypatch.setattr(runtime_service, "atomic_write", pause)
+    stopper = threading.Thread(
+        target=svc.stop_job, args=(StopJobRequest("stop", StopJobBody(F, 1)),)
+    )
+    stopper.start()
+    try:
+        assert entered.wait(5)
+        with pytest.raises(OSError):
+            job_supervisor.acquire_lock(svc.work / "claim.lock")
+        with subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "ml_orch.node.job_supervisor",
+                str(svc.work / "config.json"),
+            ]
+        ) as proc:
+            wait(svc._alive)
+            resume.set()
+            stopper.join()
+            assert proc.wait(timeout=5) == 0
+        snap = svc._read_snapshot()
+        assert snap and snap.stopped_before_launch and snap.state == State.STOPPED
+        assert not (svc.work / "launch_claim.json").exists()
+        assert not (svc.work / "code" / "launched").exists()
+    finally:
+        resume.set()
+        svc.close()

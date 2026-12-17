@@ -19,14 +19,14 @@ else:
     import fcntl
     import signal
 
-def acquire_lock(path: Path) -> BinaryIO:
+def acquire_lock(path: Path, wait: bool = False) -> BinaryIO:
     handle = path.open("a+b")
     try:
         handle.seek(0)
         if sys.platform == "win32":
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
         else:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
     except OSError:
         handle.close()
         raise
@@ -114,26 +114,25 @@ def _run(config: dict[str, Any]) -> int:
         with suppress(OSError):
             Path("/proc/self/oom_score_adj").write_text("500")
 
-    if claim.exists() or snapshot.exists():
-        return 1
-    if refresh() or stop.exists():
-        if "policy_rev" not in status:
+    emergency = snapshot.with_name("emergency")
+    with acquire_lock(snapshot.with_name("claim.lock"), wait=True):
+        if claim.exists() or snapshot.exists():
             return 1
-        status.update(stopped_before_launch=True)
-        save("STOPPED")
-        return 0
-    atomic_write(claim, json.dumps({"launch_token": token, "supervisor_pid": os.getpid()}).encode())
+        if refresh() or stop.exists() or (emergency.exists() and read_state(emergency) == b"1"):
+            if "policy_rev" not in status:
+                return 1
+            status.update(stopped_before_launch=True)
+            save("STOPPED")
+            return 0
+        atomic_write(claim, json.dumps({"launch_token": token, "supervisor_pid": os.getpid()}).encode())
     if sys.platform.startswith("linux"):
         with suppress(OSError, AttributeError):
             ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)
     try:
         with open(config["stdout_path"], "ab") as out, open(config["stderr_path"], "ab") as err:
             proc = subprocess.Popen(
-                config["argv"],
-                env=config["env"],
-                cwd=config["cwd"],
-                stdin=subprocess.DEVNULL,
-                stdout=out,
+                config["argv"], env=config["env"], cwd=config["cwd"],
+                stdin=subprocess.DEVNULL, stdout=out,
                 stderr=out if config["stderr_path"] == config["stdout_path"] else err,
                 preexec_fn=protect if os.name == "posix" else None,  # noqa: PLW1509 - dedicated single-threaded supervisor
                 start_new_session=os.name == "posix",
@@ -154,22 +153,27 @@ def _run(config: dict[str, Any]) -> int:
                 os.killpg(proc.pid, signal.SIGKILL)
 
     draining = killed = False
+    emergency_deadline = float("inf")
     try:
         save("RUNNING")
         while proc.poll() is None:
             previous = status.copy()
             with suppress(OSError, ValueError, KeyError):
+                if emergency.exists() and read_state(emergency) == b"1":
+                    draining = True
+                    emergency_deadline = min(emergency_deadline, time.monotonic() + config["grace"])
                 draining = refresh() or draining
             if draining:
                 with suppress(OSError):
                     stop.touch(exist_ok=True)
-                status["stop_reason"] = status["stop_reason"] or "authorization_expired"
+                reason = "control_disk_full" if emergency_deadline < float("inf") else "authorization_expired"
+                status["stop_reason"] = status["stop_reason"] or reason
             state = "DRAINING" if draining else "RUNNING"
             if previous != status or status["state"] != state:
                 save(state)
             hard = status["hard_deadline_mono_s"]
             kill = status["kill_deadline_mono_s"]
-            deadline = min(hard, kill) if kill is not None else hard
+            deadline = min(emergency_deadline, hard, kill if kill is not None else hard)
             if time.monotonic() >= deadline:
                 killed = True
                 break
@@ -183,16 +187,13 @@ def _run(config: dict[str, Any]) -> int:
                 while time.monotonic() < until:
                     if not os.waitpid(-1, os.WNOHANG)[0]:
                         time.sleep(0.01)
-    if code < 0:
-        status["exit_signal"] = -code
-    elif code <= 255:
-        status["exit_code"] = code
+    if code <= 255:
+        status["exit_signal" if code < 0 else "exit_code"] = abs(code)
     state = "FAILED" if killed else {0: "SUCCEEDED", 75: "STOPPED"}.get(code, "FAILED")
     if state == "FAILED":
         status["error_signature"] = "drain_timeout_killed" if killed else f"exit_{code}"
     save(state)
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(supervise(json.loads(Path(sys.argv[1]).read_bytes())))

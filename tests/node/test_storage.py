@@ -206,7 +206,7 @@ def test_mutation(tmp_path: Path, directory: bool) -> None:
                 packaging=ObjectPackaging.TAR if directory else ObjectPackaging.FILE,
             )
         )
-    assert not backend.list("").items
+    assert not backend.list("p/manifest.").items
 
 
 def test_tar(tmp_path: Path) -> None:
@@ -363,3 +363,59 @@ def test_replay_identity(
     )
     with pytest.raises(StorageConflictError):
         core.upload(request)
+
+
+def test_replay_mutation_keeps_committed_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = LocalDirBackend(tmp_path / "store")
+    client = proxy(tmp_path, backend)
+    source = tmp_path / "input"
+    source.write_bytes(b"committed")
+    request = UploadRequest(str(source), "p/object")
+    ref = client.upload(request).ref
+    put = backend.put_file
+
+    def mutate(
+        local_path: str,
+        uri: str,
+        *,
+        object_id: str | None = None,
+        packaging: ObjectPackaging = ObjectPackaging.FILE,
+    ) -> ObjectRef:
+        reused = put(local_path, uri, object_id=object_id, packaging=packaging)
+        assert reused == ref
+        source.write_bytes(b"changed")
+        return reused
+
+    monkeypatch.setattr(backend, "put_file", mutate)
+    with pytest.raises(StorageIntegrityError, match="local mutation"):
+        client.upload(request)
+    assert backend.head(ref.object_id) == ref
+    backend.get_file(ref, str(tmp_path / "copy"))
+    assert (tmp_path / "copy").read_bytes() == b"committed"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory descriptors")
+def test_download_parent_swap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    allowed = tmp_path / "allowed"
+    outside = tmp_path / "outside"
+    parent = allowed / "parent"
+    parent.mkdir(parents=True)
+    outside.mkdir()
+    backend = LocalDirBackend(tmp_path / "store")
+    source = tmp_path / "input"
+    source.write_bytes(b"data")
+    ref = backend.put_file(str(source), "p/data")
+    get = backend.get_file
+    pinned = allowed / "pinned"
+
+    def swap(ref: ObjectRef, local_path: str) -> None:
+        parent.rename(pinned)
+        parent.symlink_to(outside, target_is_directory=True)
+        get(ref, local_path)
+
+    monkeypatch.setattr(backend, "get_file", swap)
+    proxy(allowed, backend).download(DownloadRequest(ref, str(parent / "output")))
+    assert (pinned / "output").read_bytes() == b"data"
+    assert not list(outside.iterdir())
