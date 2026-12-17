@@ -34,6 +34,17 @@ def acquire_lock(path: Path) -> BinaryIO:
     return handle
 
 
+def read_state(path: Path) -> bytes:
+    # Windows can deny opens briefly while the other process replaces the file.
+    if sys.platform == "win32":
+        for _ in range(9):
+            try:
+                return path.read_bytes()
+            except PermissionError:
+                time.sleep(0.005)
+    return path.read_bytes()
+
+
 def atomic_write(path: Path, data: bytes) -> None:
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
         tmp = Path(out.name)
@@ -96,7 +107,7 @@ def _run(config: dict[str, Any]) -> int:
         atomic_write(snapshot, json.dumps(status, allow_nan=False).encode())
 
     def refresh() -> bool:
-        policy = json.loads(control.read_bytes())
+        policy = json.loads(read_state(control))
         for key in (
             "policy_rev",
             "authorized_deadline_mono_s",

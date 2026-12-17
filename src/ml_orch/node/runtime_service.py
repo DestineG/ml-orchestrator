@@ -76,7 +76,7 @@ from ml_orch.contracts.workload import (
     validate_checkpoint_path,
 )
 
-from .job_supervisor import acquire_lock, atomic_write
+from .job_supervisor import acquire_lock, atomic_write, read_state
 
 TERMINAL = {State.SUCCEEDED, State.FAILED, State.STOPPED}
 
@@ -353,7 +353,7 @@ class RuntimeService:
 
     def _read_snapshot(self) -> SupervisorStateSnapshot | None:
         try:
-            snap = SupervisorStateSnapshot.from_json(self.snapshot.read_bytes())
+            snap = SupervisorStateSnapshot.from_json(read_state(self.snapshot))
             snap.fence.require_current(self.body.fence)
             return snap
         except FileNotFoundError:
@@ -606,7 +606,8 @@ class RuntimeService:
         for path in sorted(
             (self.work / "ckpt").iterdir(), key=lambda p: p.lstat().st_mtime_ns
         ):
-            if path.name in self.wal["committed"]:
+            rejected = self.wal.get("rejected_checkpoints", [])
+            if path.name in self.wal["committed"] or path.name in rejected:
                 continue
             try:
                 validate_checkpoint_path(path)
@@ -614,9 +615,16 @@ class RuntimeService:
                 continue
             packaging = ObjectPackaging.TAR if path.is_dir() else ObjectPackaging.FILE
             uri = f"{self.prefix}/checkpoints/{path.name}"
-            ref = self.proxy.upload(
-                UploadRequest(str(path), uri, packaging=packaging)
-            ).ref
+            try:
+                ref = self.proxy.upload(
+                    UploadRequest(str(path), uri, packaging=packaging)
+                ).ref
+            except StorageIntegrityError:
+                # Published versions are immutable. A later scan (including
+                # after restart) must never bless a different copy of this name.
+                with self._lock:
+                    self._save(rejected_checkpoints=[*rejected, path.name])
+                raise
             manifest = self._publish(ManifestKind.CHECKPOINT, checkpoint_ref=ref)
             with self._lock:
                 self.ready = True
