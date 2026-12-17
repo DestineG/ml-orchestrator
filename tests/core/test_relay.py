@@ -684,3 +684,67 @@ def test_dispatch_preserves_second_queued_relay_after_head_transient_error(
     assert s.store.state(second.track_id).attempt_state is A.PENDING
     assert s.store.state(third.track_id).attempt_state is A.PENDING
     assert len(s.store.data.relay_queue) == 2
+
+
+def test_poll_once_policy_recovery_preserves_accrued_spend_floor(warm: Rig) -> None:
+    from ml_orch.contracts.runtime_api import (
+        RuntimeStateResponse,
+        StateQuery,
+        UpdatePolicyBody,
+        UpdatePolicyRequest,
+    )
+
+    warm.policy = replace(
+        warm.policy,
+        heartbeat_timeout_s=60,
+        authorized_duration_s=3600,
+        hard_deadline_s=7200,
+        max_cu=None,
+    )
+    first = warm.start()
+    s = warm.service
+    _t, a, lease = s.store.current(first.track_id)
+    shorter = replace(
+        warm.policy,
+        policy_rev=1,
+        heartbeat_timeout_s=10,
+        authorized_duration_s=30,
+        hard_deadline_s=60,
+        max_cu=None,
+    )
+    fence = a.fence(lease)
+    req = UpdatePolicyRequest(
+        f"policy-{a.attempt_id}-1", UpdatePolicyBody(fence, 0, shorter)
+    )
+    with s.store.lock:
+        d = s.store.data
+        aged_lease = replace(
+            lease,
+            segment_started_at_s=time.time() - 3600.0,
+            acquired_at_s=time.time() - 3600.0,
+        )
+        pending_attempt = replace(
+            a,
+            pending_policy=req,
+            pending_policy_ambiguous=True,
+            previous_reservation=a.reserved_budget,
+            pending_reservation=60.0 / 3600.0,
+        )
+        s.store.commit(
+            replace(
+                d,
+                attempts={**d.attempts, a.attempt_id: pending_attempt},
+                leases={**d.leases, lease.request_id: aged_lease},
+            )
+        )
+    assert lease.lease_id is not None
+
+    def observe(_query: StateQuery) -> RuntimeStateResponse:
+        return RuntimeStateResponse(fence, A.RUNNING, 5, 4, 20, 1)
+
+    with patch.object(s.broker.clients[lease.lease_id], "get_state", observe):
+        s.poll_track(first.track_id, log_offset=None)
+    _, after_a, after_l = s.store.current(first.track_id)
+    assert after_a.pending_policy is None
+    assert after_a.reserved_budget >= 1.0
+    assert after_l.active_segment_cap >= 1.0

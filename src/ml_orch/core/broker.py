@@ -15,6 +15,7 @@ from ml_orch.contracts import Message
 from ml_orch.contracts import runtime_api as api
 from ml_orch.contracts.compute import ComputeProvider
 from ml_orch.contracts.enums import AttemptState as A
+from ml_orch.contracts.enums import BillingUnit as B
 from ml_orch.contracts.enums import EventKind as E
 from ml_orch.contracts.enums import LeaseState as L
 from ml_orch.contracts.errors import (
@@ -317,12 +318,35 @@ class HttpBroker:
                     and a.pending_reservation is not None
                 ):
                     t = replace(t, policy=a.pending_policy.body.policy)
-                    lease = lease.with_cap(a.pending_reservation)
-                    if self.resolver:
-                        lease = BudgetLedger._configure(
-                            lease, t, self.resolver.resolve(t.target_id)
+                    committed = a.pending_reservation
+                    target = self.resolver.resolve(t.target_id) if self.resolver else None
+                    provider = target.provider if target else self.provider
+                    if (
+                        provider is not None
+                        and provider.capabilities().billing_unit is not B.NONE
+                    ):
+                        start = (
+                            lease.segment_started_at_s
+                            if lease.segment_started_at_s is not None
+                            else lease.acquired_at_s
                         )
-                    a = replace(a, reserved_budget=a.pending_reservation)
+                        elapsed = (
+                            max(0.0, time.time() - start) if start is not None else 0.0
+                        )
+                        ceiling = max(
+                            a.reserved_budget,
+                            a.previous_reservation or 0.0,
+                            a.pending_reservation,
+                        )
+                        accrued = min(
+                            ceiling,
+                            lease.estimated_rate_per_hour * (elapsed + 60.0) / 3600.0,
+                        )
+                        committed = max(committed, accrued)
+                    lease = lease.with_cap(committed)
+                    if target is not None:
+                        lease = BudgetLedger._configure(lease, t, target)
+                    a = replace(a, reserved_budget=committed)
                     confirmed = True
                 elif (
                     state.policy_rev == t.policy.policy_rev
