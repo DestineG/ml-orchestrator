@@ -512,6 +512,9 @@ class ColabProvider:
             raise ConnectionError("No active local Colab session for lease")
         return _session_name(name)
 
+    def recycle(self, lease_id: str, config: NodeBootstrapConfig) -> None:
+        raise UnsupportedCapabilityError("recycle implemented in M3.2")
+
     def bootstrap(self, lease_id: str, config: NodeBootstrapConfig) -> None:
         payload = json.dumps([config.command, dict(config.env), config.working_dir])
         script = _BOOTSTRAP.replace("{payload}", repr(payload))

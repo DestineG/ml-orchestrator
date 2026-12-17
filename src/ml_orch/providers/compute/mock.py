@@ -31,6 +31,7 @@ from ml_orch.contracts.errors import (
 
 DEFAULT_CAPABILITIES = ComputeCapabilities(
     provider_name="mock",
+    supports_recycle=True,
     resource_ownership=ResourceOwnership.EPHEMERAL_OWNED,
     preemptible=True,
     max_session_s=43200,
@@ -59,6 +60,8 @@ class MockComputeProvider(ComputeProvider):
         unattributed_leases: list[LeaseDescriptor] | None = None,
         enforce_tunnel_limit: bool = True,
         fail_connect: bool = False,
+        recycle_hook: Callable[[str, NodeBootstrapConfig], None] | None = None,
+        fail_next_recycle: bool = False,
         bootstrap_hook: Callable[[str, NodeBootstrapConfig], None] | None = None,
         connect_url_factory: Callable[[str, int], str] | None = None,
     ) -> None:
@@ -72,6 +75,9 @@ class MockComputeProvider(ComputeProvider):
         self.unattributed_leases = list(unattributed_leases or ())
         self.enforce_tunnel_limit = enforce_tunnel_limit
         self.fail_connect = fail_connect
+        self.recycle_calls: list[str] = []
+        self.recycle_hook = recycle_hook
+        self.fail_next_recycle = fail_next_recycle
         self.bootstrap_hook = bootstrap_hook
         self.connect_url_factory = connect_url_factory
         self._ids = count(1)
@@ -219,6 +225,23 @@ class MockComputeProvider(ComputeProvider):
 
     def disconnect(self, lease_id: str) -> None:
         self.tunnels.pop(lease_id, None)
+
+    def recycle(self, lease_id: str, config: NodeBootstrapConfig) -> None:
+        if not self._caps.supports_recycle:
+            raise UnsupportedCapabilityError()
+        self.recycle_calls.append(lease_id)
+        self.disconnect(lease_id)
+        if self.fail_next_recycle:
+            self.fail_next_recycle = False
+            raise ConnectionError("recycle failed")
+        if (
+            lease_id not in self._leases
+            or self.inspect(lease_id).state is not ProviderInstanceState.RUNNING
+        ):
+            raise ConnectionError("lease unavailable")
+        hook = self.recycle_hook or self.bootstrap_hook
+        if hook:
+            hook(lease_id, config)
 
     def bootstrap(self, lease_id: str, config: NodeBootstrapConfig) -> None:
         if lease_id not in self._leases:

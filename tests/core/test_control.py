@@ -1126,7 +1126,8 @@ def test_legacy_default_wal_restores_unconfirmed_reservations(rig: Rig) -> None:
     state = rig.start()
     store = rig.service.store
     image = json.loads(store.path.read_bytes())
-    del image["targets"]
+    for field in ("targets", "schema_version", "relay_queue", "relay_receipts"):
+        del image[field]
     scope = next(iter(image.pop("billing_scopes").values()))
     image.update(
         billing=scope["billing"],
@@ -1145,6 +1146,7 @@ def test_legacy_default_wal_restores_unconfirmed_reservations(rig: Rig) -> None:
     s = rig.reload()
     assert s.get_experiment_state(state.track_id) == state
     assert s.ledger.available == 3
+    assert s.store.data.schema_version == 2
     assert s.store.current(state.track_id)[2].reserved_remaining == 6
     assert s.store.data.billing_scopes[s.ledger.billing_scope].unattributed_cu == 2
 
@@ -1235,16 +1237,16 @@ def test_late_acquire_superseded_releases_lease(
         released.append(lease_id)
         return orig_release(lease_id)
 
-    def superseded_acquire(
-        request_id: str, hw: HardwareRequirement
-    ) -> LeaseDescriptor:
+    def superseded_acquire(request_id: str, hw: HardwareRequirement) -> LeaseDescriptor:
         desc = orig_acquire(request_id, hw)
         # Simulate another writer superseding the WAL before save commits.
         with rig.service.store.lock:
             d = rig.service.store.data
             l = d.leases[request_id]
             settled = l.transition(L.RELEASE_PENDING).transition(L.RELEASED)
-            rig.service.store.commit(replace(d, leases={**d.leases, request_id: settled}))
+            rig.service.store.commit(
+                replace(d, leases={**d.leases, request_id: settled})
+            )
         return desc
 
     monkeypatch.setattr(rig.provider, "acquire", superseded_acquire)

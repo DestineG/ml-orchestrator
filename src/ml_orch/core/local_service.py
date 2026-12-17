@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 from collections.abc import Callable, Iterable
 from contextlib import suppress
@@ -9,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
+from ml_orch.contracts import canonical_json
 from ml_orch.contracts import runtime_api as api
 from ml_orch.contracts.compute import (
     BillingSnapshot,
@@ -21,6 +23,7 @@ from ml_orch.contracts.enums import BillingUnit as B
 from ml_orch.contracts.enums import EventKind as E
 from ml_orch.contracts.enums import IsolationMode, StorageVisibility, TargetState
 from ml_orch.contracts.enums import LeaseState as L
+from ml_orch.contracts.enums import ProviderInstanceState as P
 from ml_orch.contracts.errors import (
     BudgetExceededError,
     GenerationConflictError,
@@ -37,6 +40,7 @@ from ml_orch.contracts.spec_policy import (
     ControlService,
     ExperimentPolicy,
     ExperimentSpec,
+    RelayPlacement,
     TrackState,
 )
 from ml_orch.contracts.storage import ObjectRef, StorageBackend
@@ -48,6 +52,8 @@ from .ledger import (
     BudgetLedger,
     ControlStateStore,
     LeaseRecord,
+    RelayQueueEntry,
+    RelayReceipt,
     TrackRecord,
 )
 from .reconciler import Reconciler, verify
@@ -172,7 +178,36 @@ class LocalControlService(ControlService):
             return list(self.store.data.targets.values())
 
     def drain_target(self, target_id: str) -> TargetRecord:
-        return self._transition(target_id, TargetState.DRAINING)
+        with self.store.lock:
+            d = self.store.data
+            if d.targets[target_id].state is TargetState.REMOVED:
+                raise ValueError("removed target")
+            record = replace(d.targets[target_id], state=TargetState.DRAINING)
+            for q in d.relay_queue:
+                if q.target_id == target_id:
+                    d = d.dequeue(
+                        replace(
+                            d.attempts[q.attempt_id],
+                            state=A.FAILED,
+                            error_signature="target_draining",
+                            detached=True,
+                        )
+                    )
+            pending = {
+                k: l.transition(L.RELEASE_PENDING)
+                for k, l in d.leases.items()
+                if l.target_id == target_id and l.state is L.IDLE
+            }
+            self.store.commit(
+                replace(
+                    d,
+                    targets={**d.targets, target_id: record},
+                    leases={**d.leases, **pending},
+                )
+            )
+        for key in pending:
+            self.reconciler.release(key)
+        return record
 
     def remove_target(self, target_id: str) -> TargetRecord:
         return self._transition(target_id, TargetState.REMOVED)
@@ -224,19 +259,56 @@ class LocalControlService(ControlService):
                 raise ValueError("inactive target")
             return self.resolve(target_id)
 
+    def list_leases(self, target_id: str | None = None) -> list[LeaseRecord]:
+        with self.store.lock:
+            return [
+                l
+                for l in self.store.data.leases.values()
+                if target_id is None or l.target_id == target_id
+            ]
+
+    def _release_idle(self, lease: LeaseRecord) -> LeaseRecord:
+        with self.store.lock:
+            current = self.store.data.leases[lease.request_id]
+            if current.state is not L.IDLE or current.lease_epoch != lease.lease_epoch:
+                return current
+            self.store.save(lease=current.transition(L.RELEASE_PENDING))
+        return self.reconciler.release(lease.request_id)
+
+    def release_idle_leases(self, target_id: str | None = None) -> list[LeaseRecord]:
+        return [
+            self._release_idle(l)
+            for l in self.list_leases(target_id)
+            if l.state is L.IDLE
+        ]
+
+    def sweep_idle(self, target_id: str | None = None) -> list[LeaseRecord]:
+        return [
+            self._release_idle(l)
+            for l in self.list_leases(target_id)
+            if l.state is L.IDLE
+            and (l.idle_until_s or 0) <= time.time()
+            and l.target_id in self._targets
+        ]
+
     def reconcile_all(self) -> list[TrackState]:
+        self.sweep_idle()
+        for lease in self.list_leases():
+            if lease.state is L.RECYCLING and lease.target_id in self._targets:
+                self.reconciler.reconcile_lease(lease.request_id)
+        self._dispatch_relay_queue()
         with self.store.lock:
             d = self.store.data
             keys = [
                 key
                 for key in d.tracks
-                if self.store.current(key)[2].state is not L.RELEASED
+                if not d.attempts[d.tracks[key].attempt_id].detached
             ]
-            referenced = {a.request_id for a in d.attempts.values()}
+
             orphans = [
                 req_id
                 for req_id, lease in d.leases.items()
-                if req_id not in referenced and lease.state is L.RELEASE_PENDING
+                if lease.owner_attempt_id is None and lease.state is L.RELEASE_PENDING
             ]
         states = []
         for key in keys:
@@ -269,7 +341,7 @@ class LocalControlService(ControlService):
 
     def get_experiment_state(self, track_id: str) -> TrackState:
         with self.store.lock:
-            self.resolve(self.store.current(track_id)[0].target_id)
+            self.resolve(self.store.snapshot(track_id)[0].target_id)
             return self.store.state(track_id)
 
     def _refresh(self, target: ExecutionTarget | None = None) -> None:
@@ -310,7 +382,16 @@ class LocalControlService(ControlService):
         policy: ExperimentPolicy,
         *,
         target_id: str | None = None,
+        relay: RelayPlacement | None = None,
     ) -> TrackState:
+        digest = self._digest(
+            relay, ["submit", spec.to_dict(), policy.to_dict(), target_id]
+        )
+        if relay:
+            replay = self._replay(relay, digest)
+            if replay:
+                return replay
+            target_id = self._affinity_target(relay, target_id)
         target = self._active(target_id)
         binding = (target.target_id, spec.compute_spec_sha256())
         inputs = self._inputs.get(binding)
@@ -323,10 +404,45 @@ class LocalControlService(ControlService):
             return self._begin(
                 TrackRecord(
                     key, spec, policy, uuid4().hex, *inputs, target_id=target.target_id
-                )
+                ),
+                relay,
+                digest,
             )
 
-    def _begin(self, t: TrackRecord) -> TrackState:
+    @staticmethod
+    def _digest(relay: RelayPlacement | None, payload: list[object]) -> str:
+        return (
+            hashlib.sha256(canonical_json([relay.to_dict(), *payload])).hexdigest()
+            if relay
+            else ""
+        )
+
+    def _replay(self, relay: RelayPlacement, digest: str) -> TrackState | None:
+        with self.store.lock:
+            receipt = self.store.data.relay_receipts.get(relay.idempotency_key)
+            if receipt is None:
+                return None
+            if receipt.digest != digest:
+                raise IdempotencyConflictError()
+            return self.store.state(receipt.track_id)
+
+    def _affinity_target(self, relay: RelayPlacement, target_id: str | None) -> str:
+        with self.store.lock:
+            d = self.store.data
+            after = d.tracks.get(relay.after_track_id)
+            if (
+                not after
+                or after.attempt_id != relay.after_attempt_id
+                or target_id not in (None, after.target_id)
+            ):
+                raise GenerationConflictError()
+            if d.targets[after.target_id].state is not TargetState.ACTIVE:
+                raise TargetUnavailableError(after.target_id)
+            return after.target_id
+
+    def _begin(
+        self, t: TrackRecord, relay: RelayPlacement | None = None, digest: str = ""
+    ) -> TrackState:
         key = t.track_id
         target = self._active(t.target_id)
         with self.store.lock:
@@ -334,8 +450,9 @@ class LocalControlService(ControlService):
         a = AttemptRecord(
             t.attempt_id,
             generation,
-            uuid4().hex,
+            None,
             t.resume_anchor,
+            track_id=key,
             target_id=t.target_id,
         )
         # Validate all scientific input bindings and wire size before admission.
@@ -358,16 +475,114 @@ class LocalControlService(ControlService):
             and not caps.supports_cgroup_v2_isolation
         ):
             raise UnsupportedCapabilityError()
+        warm = (
+            t.policy.allow_warm_reuse
+            and target.idle_ttl_s > 0
+            and caps.supports_recycle
+        )
+        if relay:
+            if not warm:
+                raise UnsupportedCapabilityError("warm relay unavailable")
+            with self.store.lock:
+                replay = self._replay(relay, digest)
+                if replay:
+                    return replay
+                self._affinity_target(relay, t.target_id)
+                d = self.store.data
+                prior = d.attempts[relay.after_attempt_id]
+                lease = d.leases.get(prior.request_id or "")
+                if not lease:
+                    raise GenerationConflictError()
+                if (
+                    not lease.hardware_profile
+                    or lease.hardware_profile.gpu_count != t.spec.hardware.gpu_count
+                ):
+                    raise HardwareIncompatibleError()
+                eligible = (
+                    lease.state
+                    in (L.ALLOCATING, L.BOOTSTRAPPING, L.OCCUPIED, L.RECYCLING, L.IDLE)
+                    and (lease.owner_attempt_id or lease.last_attempt_id)
+                    == prior.attempt_id
+                    and (not prior.stop or prior.detached)
+                    and (
+                        lease.state is not L.IDLE
+                        or (lease.idle_until_s or 0) > time.time()
+                    )
+                )
+                if not eligible and not relay.allow_cold_fallback:
+                    raise GenerationConflictError("affinity unavailable")
+                entry = RelayQueueEntry(
+                    key,
+                    a.attempt_id,
+                    t.target_id,
+                    time.time(),
+                    lease.request_id,
+                    relay.idempotency_key,
+                    relay.allow_cold_fallback,
+                )
+                self.store.commit_operation(
+                    replace(
+                        d.enroll(t, a),
+                        relay_queue=(*d.relay_queue, entry),
+                        relay_receipts={
+                            **d.relay_receipts,
+                            relay.idempotency_key: RelayReceipt(digest, key),
+                        },
+                    )
+                )
+            if not eligible:
+                try:
+                    return self._cold(t, a, target)
+                except (BudgetExceededError, TargetUnavailableError) as exc:
+                    reason = (
+                        "budget_exceeded"
+                        if isinstance(exc, BudgetExceededError)
+                        else "relay_lease_lost"
+                    )
+                    self._fail_queued(entry, reason)
+                    raise
+            if lease.state is L.IDLE:
+                self._dispatch_relay_queue()
+            return self.store.state(key)
+        if warm:
+            self.sweep_idle(t.target_id)
+            self._dispatch_relay_queue()
+            for candidate in self._candidates(t):
+                if self._claim(t, a, candidate, target):
+                    return self._launch(key)
+        return self._cold(t, a, target)
+
+    def _segment_amount(
+        self, t: TrackRecord, rate: float, target: ExecutionTarget, margin: float
+    ) -> float:
+        policy = t.policy
+        if (
+            target.provider.capabilities().billing_unit is B.CU
+            and policy.max_cu is not None
+        ):
+            policy = replace(policy, max_cu=max(0.0, policy.max_cu - t.spent_cu))
+        elif (
+            target.provider.capabilities().billing_unit is B.USD
+            and policy.max_usd is not None
+        ):
+            policy = replace(policy, max_usd=max(0.0, policy.max_usd - t.spent_usd))
+        return self._amount(policy, rate, target, margin)
+
+    def _cold(
+        self, t: TrackRecord, a: AttemptRecord, target: ExecutionTarget
+    ) -> TrackState:
+        key = t.track_id
         rate = target.provider.estimate_rate_per_hour(t.spec.hardware)
-        amount = self._amount(t.policy, rate, target, target.startup_margin_s)
+        amount = self._segment_amount(t, rate, target, target.startup_margin_s)
         with self.store.mutex("billing", target.billing_scope):
             self._refresh(target)
             self.ledger.for_scope(target.billing_scope).reserve(
-                a.request_id,
+                uuid4().hex,
                 amount,
                 rate,
                 track=t,
                 attempt=a,
+                target=target,
                 startup_margin_s=target.startup_margin_s,
             )
         self.broker.emit(key, E.LEASE_STATE_CHANGED, L.ALLOCATING.value)
@@ -400,6 +615,7 @@ class LocalControlService(ControlService):
         t, a, l = self.store.current(key)
         target = self.resolve(t.target_id)
         before = self.store.state(key)
+        a.require_active_on(l)
         if a.state is A.FROZEN_CONFLICT:
             raise GenerationConflictError("frozen attempt")
         if l.state is L.ALLOCATING:
@@ -425,7 +641,9 @@ class LocalControlService(ControlService):
                 ) as exc:
                     self.store.save(
                         lease=l.transition(L.RELEASE_PENDING).transition(L.RELEASED),
-                        attempt=replace(a, state=A.FAILED, error_signature=str(exc)),
+                        attempt=replace(
+                            a, state=A.FAILED, detached=True, error_signature=str(exc)
+                        ),
                     )
                     self.broker.changes(before)
                     raise
@@ -433,7 +651,12 @@ class LocalControlService(ControlService):
                     self.store.save(lease=l.transition(L.ALLOCATION_UNKNOWN))
                     self.broker.changes(before)
                     return self.store.state(key)
-                l = replace(l.transition(L.BOOTSTRAPPING), descriptor=desc)
+                l = replace(
+                    l.transition(L.BOOTSTRAPPING),
+                    descriptor=desc,
+                    acquired_at_s=time.time(),
+                    segment_started_at_s=time.time(),
+                )
                 try:
                     self.store.save(lease=l)
                 except GenerationConflictError:
@@ -466,6 +689,7 @@ class LocalControlService(ControlService):
                 env = dict(config.env)
                 env.update(
                     ML_ORCH_LEASE_ID=fence.lease_id,
+                    ML_ORCH_LEASE_EPOCH=str(l.lease_epoch),
                     ML_ORCH_ATTEMPT_ID=a.attempt_id,
                     ML_ORCH_GENERATION=str(a.generation),
                     ML_ORCH_TRACK_ID=key,
@@ -489,12 +713,7 @@ class LocalControlService(ControlService):
                 self.broker.changes(before)
                 self.reconciler.reconcile_track(key)
                 raise
-            l = l.transition(L.IDLE)
-            self.store.save(lease=l)
-            self.broker.changes(before)
-            before = self.store.state(key)
-        if l.state is L.IDLE:
-            l = l.transition(L.OCCUPIED)
+            l = l.transition(L.IDLE).transition(L.OCCUPIED)
             self.store.save(lease=l)
             self.broker.changes(before)
             before = self.store.state(key)
@@ -507,8 +726,12 @@ class LocalControlService(ControlService):
             t.dataset_refs,
             t.initial_weights_ref,
             a.resume_from,
+            a.lease_epoch,
         )
-        request = api.StartJobRequest("start-" + a.attempt_id, body)
+        request = a.start_intent or api.StartJobRequest("start-" + a.attempt_id, body)
+        if not a.start_intent:
+            a = replace(a, start_intent=request)
+            self.store.save(attempt=a)
         try:
             receipt = self.broker.call(
                 fence.lease_id, lambda c: c.start_job(request), target_id=t.target_id
@@ -544,8 +767,18 @@ class LocalControlService(ControlService):
         return self.reconciler.abandon_allocation(track_id)
 
     def reconcile_track(self, track_id: str) -> TrackState:
+        self._reconcile_track(track_id)
+        self._dispatch_relay_queue()
+        return self.store.state(track_id)
+
+    def _reconcile_track(self, track_id: str) -> TrackState:
         with self.store.track_lock(track_id):
-            self.resolve(self.store.current(track_id)[0].target_id)
+            _, attempt, lease = self.store.snapshot(track_id)
+            if not lease:
+                return self.store.state(track_id)
+            if attempt.detached or lease.owner_attempt_id != attempt.attempt_id:
+                return self.reconciler.reconcile_track(track_id)
+            self.resolve(self.store.snapshot(track_id)[0].target_id)
             _, a, l = self.store.current(track_id)
             if a.state is A.FROZEN_CONFLICT:
                 return self.reconciler.reconcile_track(track_id)
@@ -554,7 +787,7 @@ class LocalControlService(ControlService):
                 _t, a, l = self.store.current(track_id)
                 if l.state is L.ALLOCATION_UNKNOWN:
                     return self.store.state(track_id)
-            if l.state in (L.ALLOCATING, L.BOOTSTRAPPING, L.IDLE):
+            if l.state in (L.ALLOCATING, L.BOOTSTRAPPING):
                 return self._launch(track_id)
             if l.state in (L.OCCUPIED, L.UNKNOWN) and not a.start_accepted:
                 state = self._launch(track_id)
@@ -577,8 +810,17 @@ class LocalControlService(ControlService):
             )
 
     def poll_track(self, track_id: str, *, log_offset: int | None = 0) -> TrackState:
+        self.sweep_idle()
+        self._dispatch_relay_queue()
+        self._poll_track(track_id, log_offset)
+        self._dispatch_relay_queue()
+        return self.store.state(track_id)
+
+    def _poll_track(self, track_id: str, log_offset: int | None) -> TrackState:
         with self.store.track_lock(track_id):
-            self.resolve(self.store.current(track_id)[0].target_id)
+            if self.store.snapshot(track_id)[2] is None:
+                return self.store.state(track_id)
+            self.resolve(self.store.snapshot(track_id)[0].target_id)
             t, a, l = self.store.current(track_id)
             if (
                 not a.start_accepted
@@ -615,6 +857,7 @@ class LocalControlService(ControlService):
                 or AttemptStateMachine.is_terminal(a.state)
             ):
                 raise PolicyFrozenError()
+            a.require_active_on(l)
             fence = a.fence(l)
             if policy.policy_rev == t.policy.policy_rev:
                 policy = replace(policy, policy_rev=t.policy.policy_rev + 1)
@@ -627,10 +870,13 @@ class LocalControlService(ControlService):
             old = (
                 a.previous_reservation
                 if a.previous_reservation is not None
-                else l.initial_reservation
+                else a.reserved_budget
             )
-            amount = self._amount(
-                policy, l.estimated_rate_per_hour, target, l.startup_margin_s
+            amount = self._segment_amount(
+                replace(t, policy=policy),
+                l.estimated_rate_per_hour,
+                target,
+                l.startup_margin_s,
             )
             ambiguous = a.pending_policy_ambiguous or a.pending_policy is not None
             if not a.pending_policy:
@@ -638,11 +884,10 @@ class LocalControlService(ControlService):
                     if amount > old:
                         self._refresh(target)
                     with self.store.lock:
-                        if (
-                            amount > old
-                            and self.ledger.for_scope(l.billing_scope).available
-                            < amount - old
-                        ):
+                        l = self.store.data.leases[l.request_id]
+                        if amount > old and self.ledger.for_scope(
+                            l.billing_scope
+                        ).available < max(0.0, amount - l.active_segment_cap):
                             self.broker.emit(
                                 track_id,
                                 E.BUDGET_WARNING,
@@ -657,7 +902,7 @@ class LocalControlService(ControlService):
                             previous_reservation=old,
                             pending_reservation=amount,
                         )
-                        l = replace(l, initial_reservation=max(old, amount))
+                        l = l.with_cap(max(l.active_segment_cap, amount))
                         self.store.save(attempt=a, lease=l)
 
             def mark_retry() -> None:
@@ -680,23 +925,33 @@ class LocalControlService(ControlService):
                 InvalidRequestError,
             ):
                 if not ambiguous:
-                    self.store.save(
-                        attempt=cleared, lease=replace(l, initial_reservation=old)
-                    )
+                    self.store.save(attempt=cleared, lease=l.with_cap(old))
                 raise
             reply.fence.require_current(fence)
             if reply.policy_rev != policy.policy_rev:
                 raise PolicyRevConflictError()
             self.store.save(
                 track=replace(t, policy=policy),
-                attempt=cleared,
-                lease=replace(l, initial_reservation=amount),
+                attempt=replace(cleared, reserved_budget=amount),
+                lease=BudgetLedger._configure(
+                    l.with_cap(amount), replace(t, policy=policy), target
+                ),
             )
             self.broker.changes(before)
             return self.store.state(track_id)
 
     def stop_experiment(self, track_id: str) -> TrackState:
         with self.store.track_lock(track_id):
+            with self.store.lock:
+                _, queued, bound = self.store.snapshot(track_id)
+                if not bound:
+                    if queued.state is A.PENDING:
+                        self.store.commit_operation(
+                            self.store.data.dequeue(
+                                replace(queued, state=A.STOPPED, detached=True)
+                            )
+                        )
+                    return self.store.state(track_id)
             target = self.resolve(self.store.current(track_id)[0].target_id)
             _t, a, l = self.store.current(track_id)
             before = self.store.state(track_id)
@@ -704,6 +959,7 @@ class LocalControlService(ControlService):
                 return before
             if not a.start_accepted:
                 raise GenerationConflictError("job acceptance unresolved")
+            a.require_active_on(l)
             fence = a.fence(l)
             request = a.stop or api.StopJobRequest(
                 "stop-" + a.attempt_id, api.StopJobBody(fence, target.drain_timeout_s)
@@ -717,7 +973,7 @@ class LocalControlService(ControlService):
             )
             reply.fence.require_current(fence)
             if AttemptStateMachine.is_terminal(reply.state):
-                return self.reconciler.reconcile_track(track_id)
+                return self.reconcile_track(track_id)
             if l.state is L.UNKNOWN:
                 l = l.transition(L.OCCUPIED)
             self.store.save(attempt=replace(a, state=A.DRAINING), lease=l)
@@ -730,8 +986,17 @@ class LocalControlService(ControlService):
         *,
         allow_restart_from_scratch: bool = False,
         target_id: str | None = None,
+        relay: RelayPlacement | None = None,
     ) -> TrackState:
+        digest = self._digest(
+            relay, ["resume", track_id, allow_restart_from_scratch, target_id]
+        )
         with self.store.track_lock(track_id):
+            if relay:
+                replay = self._replay(relay, digest)
+                if replay:
+                    return replay
+                target_id = self._affinity_target(relay, target_id)
             target = self.resolve(self.store.current(track_id)[0].target_id)
             t, a, l = self.store.current(track_id)
             if a.state is A.FROZEN_CONFLICT or not AttemptStateMachine.is_terminal(
@@ -749,9 +1014,9 @@ class LocalControlService(ControlService):
                 )
             ):
                 raise ValueError("incompatible storage namespace")
-            if l.state is L.RELEASE_PENDING and not crossing:
+            if not a.detached and l.state is L.RELEASE_PENDING and not crossing:
                 l = self.reconciler.release(l.request_id)
-            if l.state is not L.RELEASED:
+            if not a.detached and l.state is not L.RELEASED:
                 raise GenerationConflictError("release unconfirmed")
             if self.reconciler.check_conflict(track_id):
                 raise GenerationConflictError("conflicting terminal manifests")
@@ -779,5 +1044,159 @@ class LocalControlService(ControlService):
                     latest_manifest_ref=None,
                     result=(),
                     target_id=destination.target_id,
-                )
+                ),
+                relay,
+                digest,
             )
+
+    def _probe(self, l: LeaseRecord, hw: HardwareRequirement) -> None:
+        target = self.resolve(l.target_id)
+        if not l.lease_id or target.provider.inspect(l.lease_id).state is not P.RUNNING:
+            raise TargetUnavailableError()
+        health = self.broker.call(
+            l.lease_id, lambda c: c.healthz(), target_id=l.target_id
+        )
+        if (
+            health.lease_epoch != l.lease_epoch
+            or health.bound_fence is not None
+            or any(not gpu.healthy for gpu in health.gpu_info)
+        ):
+            raise GenerationConflictError()
+        self._check(health, hw)
+
+    def _candidates(self, t: TrackRecord) -> list[LeaseRecord]:
+        inputs = set(t.input_digests)
+        return sorted(
+            (
+                l
+                for l in self.list_leases(t.target_id)
+                if l.state is L.IDLE
+                and l.hardware_profile
+                and l.hardware_profile.gpu_count == t.spec.hardware.gpu_count
+            ),
+            key=lambda l: (
+                -len(inputs.intersection(l.cached_digests)),
+                l.idle_since_s or 0,
+                l.request_id,
+            ),
+        )
+
+    def _claim(
+        self, t: TrackRecord, a: AttemptRecord, l: LeaseRecord, target: ExecutionTarget
+    ) -> bool:
+        try:
+            if (l.idle_until_s or 0) <= time.time():
+                raise TargetUnavailableError()
+            self._probe(l, t.spec.hardware)
+        except HardwareIncompatibleError:
+            return False
+        except Exception:  # noqa: BLE001 - fail closed on any provider error
+            self._release_idle(l)
+            return False
+        amount = self._segment_amount(
+            t, l.estimated_rate_per_hour, target, l.startup_margin_s
+        )
+        with self.store.mutex("billing", l.billing_scope):
+            self._refresh(target)
+            with self.store.lock:
+                current = self.store.data.leases[l.request_id]
+                if current.state is not L.IDLE or current.lease_epoch != l.lease_epoch:
+                    return False
+                queue = self.store.data.relay_queue
+                head = next(
+                    (q for q in queue if q.affinity_request_id == l.request_id), None
+                )
+                if not head:
+                    head = next(
+                        (
+                            q
+                            for q in queue
+                            if q.target_id == l.target_id
+                            and q.affinity_request_id is None
+                        ),
+                        None,
+                    )
+                if head and head.attempt_id != a.attempt_id:
+                    return False
+                self.ledger.for_scope(l.billing_scope).bind_attempt_to_lease(
+                    current, t, a, target, amount
+                )
+        return True
+
+    def _fail_queued(self, entry: RelayQueueEntry, reason: str) -> None:
+        with self.store.lock:
+            d = self.store.data
+            if entry in d.relay_queue:
+                attempt = replace(
+                    d.attempts[entry.attempt_id],
+                    state=A.FAILED,
+                    error_signature=reason,
+                    detached=True,
+                )
+                self.store.commit_operation(d.dequeue(attempt))
+
+    def _dispatch_relay_queue(self) -> None:
+        with self.store.lock:
+            queue = self.store.data.relay_queue
+        for entry in sorted(queue, key=lambda q: q.affinity_request_id is None):
+            if entry.target_id not in self._targets:
+                continue
+            with self.store.track_lock(entry.track_id):
+                with self.store.lock:
+                    d = self.store.data
+                    if entry not in d.relay_queue:
+                        continue
+                    t = d.tracks[entry.track_id]
+                    a = d.attempts[entry.attempt_id]
+                    active = d.targets[t.target_id].state is TargetState.ACTIVE
+                    l = d.leases.get(entry.affinity_request_id or "")
+                reason = "target_draining" if not active else "relay_lease_lost"
+                if active:
+                    target = self.resolve(t.target_id)
+                    if l and l.state in (
+                        L.ALLOCATING,
+                        L.BOOTSTRAPPING,
+                        L.RECYCLING,
+                        L.OCCUPIED,
+                        L.ALLOCATION_UNKNOWN,
+                        L.UNKNOWN,
+                    ):
+                        if not l.lease_id or l.state not in (L.OCCUPIED, L.UNKNOWN):
+                            continue
+                        try:
+                            if target.provider.inspect(l.lease_id).state not in (
+                                P.ABSENT,
+                                P.UNHEALTHY,
+                            ):
+                                continue
+                        except (OSError, MlOrchError, RuntimeError):
+                            continue
+                    candidates = (
+                        ([l] if l and l.state is L.IDLE else [])
+                        if entry.affinity_request_id
+                        else self._candidates(t)
+                    )
+                    if not entry.affinity_request_id and not candidates:
+                        continue
+                    claimed = False
+                    for candidate in candidates:
+                        try:
+                            claimed = self._claim(t, a, candidate, target)
+                        except BudgetExceededError:
+                            reason = "budget_exceeded"
+                            self._release_idle(candidate)
+                            break
+                        if claimed:
+                            break
+                    if claimed:
+                        self._launch(t.track_id)
+                        continue
+                    if entry.allow_cold_fallback:
+                        try:
+                            self._cold(t, a, target)
+                            continue
+                        except BudgetExceededError:
+                            reason = "budget_exceeded"
+                        except TargetUnavailableError:
+                            pass
+                self._fail_queued(entry, reason)

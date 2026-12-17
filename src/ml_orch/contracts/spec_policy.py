@@ -5,7 +5,16 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from . import Amount, Count, Digest, Message, Name, Positive, canonical_json
+from . import (
+    Amount,
+    Count,
+    Digest,
+    HeaderToken,
+    Message,
+    Name,
+    Positive,
+    canonical_json,
+)
 from .compute import HardwareRequirement
 from .enums import AttemptState, EventKind, LeaseState
 from .storage import ObjectRef
@@ -58,6 +67,25 @@ def compute_spec_sha256(spec: ExperimentSpec) -> str:
 
 
 @dataclass(frozen=True)
+class RelayPlacement(Message):
+    after_track_id: Name
+    after_attempt_id: Name
+    idempotency_key: HeaderToken
+    allow_cold_fallback: bool = False
+
+
+@dataclass(frozen=True)
+class UsageSummary(Message):
+    samples: Count = 0
+    mean_gpu_pct: Amount | None = None
+    peak_gpu_bytes: Count | None = None
+    peak_ram_bytes: Count | None = None
+    peak_cpu_millicores: Count | None = None
+    oom_kills: Count | None = None
+    last_seq: Count = 0
+
+
+@dataclass(frozen=True)
 class ExperimentPolicy(Message):
     """Durations are relative seconds. The node derives monotonic deadlines."""
 
@@ -71,6 +99,7 @@ class ExperimentPolicy(Message):
     latest: Positive = 3
     keep_best: bool = True
     allow_warm_reuse: bool = False
+    idle_ttl_s: Count | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -116,6 +145,7 @@ class ControlService(Protocol):
         policy: ExperimentPolicy,
         *,
         target_id: str | None = None,
+        relay: RelayPlacement | None = None,
     ) -> TrackState: ...
     def get_experiment_state(self, track_id: str) -> TrackState: ...
     def update_policy(self, track_id: str, policy: ExperimentPolicy) -> TrackState: ...
@@ -126,6 +156,7 @@ class ControlService(Protocol):
         *,
         allow_restart_from_scratch: bool = False,
         target_id: str | None = None,
+        relay: RelayPlacement | None = None,
     ) -> TrackState:
         """Require a verified resume anchor unless a fresh start is explicitly allowed."""
         ...

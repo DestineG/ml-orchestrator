@@ -34,7 +34,7 @@ from .spec_policy import ExperimentPolicy, ExperimentSpec
 from .storage import ObjectRef
 from .workload import EXIT_OK, validate_stop_exit
 
-PROTOCOL_VERSION = "1.0-rc2"
+PROTOCOL_VERSION = "1.1"
 MAX_HTTP_PAYLOAD_BYTES = 65536
 MAX_STATE_PAYLOAD_BYTES = 2048
 
@@ -70,6 +70,14 @@ class HealthzResponse(HttpMessage):
     server_time_s: Amount
     supports_self_release: bool
     protocol_version: Name
+    lease_epoch: Count = 0
+    bound_fence: GenerationFence | None = None
+    handoff_token: HeaderToken | None = None
+    idle_guard_ready: bool = False
+    idle_remaining_s: Amount | None = None
+    cpu_limit_millicores: Count | None = None
+    memory_limit_bytes: Count | None = None
+    shm_total_bytes: Count | None = None
 
     def require_compatible(self) -> None:
         if self.protocol_version != PROTOCOL_VERSION:
@@ -88,6 +96,7 @@ class StartJobBody(HttpMessage):
     dataset_refs: tuple[ObjectRef, ...] = ()
     initial_weights_ref: ObjectRef | None = None
     resume_from: ObjectRef | None = None
+    lease_epoch: Count = 0
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -157,6 +166,13 @@ class Telemetry(Message):
     memory_current_bytes: Count | None = None
     oom_kills: Count | None = None
     global_step: Count | None = None
+    sample_seq: Count | None = None
+    sample_age_ms: Count | None = None
+    gpu_used_bytes: Count | None = None
+    gpu_total_bytes: Count | None = None
+    cpu_millicores: Count | None = None
+    memory_peak_bytes: Count | None = None
+    low_util_s: Count | None = None
 
 
 @dataclass(frozen=True)

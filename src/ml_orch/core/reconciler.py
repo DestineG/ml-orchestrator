@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import time
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 
 from ml_orch.contracts.enums import AttemptState as A
-from ml_orch.contracts.enums import EventKind
+from ml_orch.contracts.enums import EventKind, TargetState
 from ml_orch.contracts.enums import LeaseState as L
 from ml_orch.contracts.enums import ManifestKind as M
 from ml_orch.contracts.enums import ProviderInstanceState as P
 from ml_orch.contracts.errors import (
+    BudgetExceededError,
     GenerationConflictError,
     MlOrchError,
     StorageIncompleteListError,
@@ -23,9 +26,11 @@ from ml_orch.contracts.storage import ManifestDocument, ObjectRef, StorageBacken
 from ml_orch.contracts.workload import WorkloadResult
 
 from .broker import HttpBroker
-from .ledger import ControlStateStore, LeaseRecord
+from .ledger import AttemptRecord, ControlStateStore, LeaseRecord, TrackRecord
 from .state_machines import AttemptStateMachine
-from .targets import TargetResolver
+
+if TYPE_CHECKING:
+    from .local_service import LocalControlService
 
 
 def verify(storage: StorageBackend, ref: ObjectRef, *, read: bool = False) -> bytes:
@@ -83,7 +88,7 @@ def _verify_result(storage: StorageBackend, doc: ManifestDocument) -> None:
 class Reconciler:
     def __init__(
         self,
-        resolver: TargetResolver,
+        resolver: LocalControlService,
         store: ControlStateStore,
         broker: HttpBroker | None = None,
     ) -> None:
@@ -108,7 +113,12 @@ class Reconciler:
             if desc:
                 if desc.request_id != request_id:
                     return lease
-                lease = replace(lease.transition(L.BOOTSTRAPPING), descriptor=desc)
+                lease = replace(
+                    lease.transition(L.BOOTSTRAPPING),
+                    descriptor=desc,
+                    acquired_at_s=time.time(),
+                    segment_started_at_s=time.time(),
+                )
             else:
                 caps = provider.capabilities().allocation
                 if not caps.supports_authoritative_absence:
@@ -118,14 +128,12 @@ class Reconciler:
                 else:
                     lease = lease.transition(L.RELEASE_PENDING).transition(L.RELEASED)
             failed = None
-            if lease.state is L.RELEASED:
-                failed = next(
-                    (
-                        replace(a, state=A.FAILED, error_signature="allocation absent")
-                        for a in self.store.data.attempts.values()
-                        if a.request_id == request_id
-                    ),
-                    None,
+            if lease.state is L.RELEASED and lease.last_attempt_id:
+                failed = replace(
+                    self.store.data.attempts[lease.last_attempt_id],
+                    state=A.FAILED,
+                    detached=True,
+                    error_signature="allocation absent",
                 )
             self.store.save(lease=lease, attempt=failed)
             return lease
@@ -141,7 +149,10 @@ class Reconciler:
             self.store.save(
                 lease=lease.transition(L.RELEASE_PENDING).transition(L.RELEASED),
                 attempt=replace(
-                    a, state=A.FAILED, error_signature="allocation abandoned"
+                    a,
+                    state=A.FAILED,
+                    detached=True,
+                    error_signature="allocation abandoned",
                 ),
             )
             if self.broker:
@@ -181,17 +192,12 @@ class Reconciler:
             if state is P.ABSENT:
                 lease = lease.transition(L.RELEASED)
                 with self.store.lock:
-                    attempt = next(
-                        (
-                            a
-                            for a in self.store.data.attempts.values()
-                            if a.request_id == request_id
-                        ),
-                        None,
-                    )
+                    attempt = self.store.data.attempts.get(lease.last_attempt_id or "")
                     self.store.save(
                         lease=lease,
-                        attempt=attempt.clear_pending_policy() if attempt else None,
+                        attempt=replace(attempt.clear_pending_policy(), detached=True)
+                        if attempt
+                        else None,
                     )
             return lease
 
@@ -238,16 +244,18 @@ class Reconciler:
 
     def _freeze(self, key: str) -> None:
         t, a, lease = self.store.current(key)
-        if lease.state not in (L.RELEASE_PENDING, L.RELEASED):
+        owns = lease.owner_attempt_id == a.attempt_id
+        if owns and lease.state not in (L.RELEASE_PENDING, L.RELEASED):
             lease = lease.transition(L.RELEASE_PENDING)
         self.store.save(
             track=replace(
                 t, result=(), latest_manifest_ref=None, resume_anchor=a.resume_from
             ),
             attempt=replace(a, state=A.FROZEN_CONFLICT),
-            lease=lease,
+            lease=lease if owns else None,
         )
-        self.release(lease.request_id)
+        if owns:
+            self.release(lease.request_id)
 
     def check_conflict(self, track_id: str) -> bool:
         with self.store.track_lock(track_id):
@@ -281,7 +289,14 @@ class Reconciler:
             self.resolver.resolve(self.store.current(track_id)[0].target_id)
             before = self.store.state(track_id)
             _t, a, l = self.store.current(track_id)
-            if a.state is A.FROZEN_CONFLICT and l.state in (L.OCCUPIED, L.UNKNOWN):
+            if a.detached or (
+                l.owner_attempt_id != a.attempt_id and l.last_attempt_id != a.attempt_id
+            ):
+                self.check_conflict(track_id)
+                return self.store.state(track_id)
+            if l.state is L.RECYCLING:
+                self.reconcile_lease(l.request_id)
+            elif a.state is A.FROZEN_CONFLICT and l.state in (L.OCCUPIED, L.UNKNOWN):
                 # Recover conflicts persisted before lease cleanup was introduced.
                 self._freeze(track_id)
             elif l.state is L.ALLOCATION_UNKNOWN:
@@ -296,6 +311,7 @@ class Reconciler:
                 if l.state is L.RELEASE_PENDING:
                     self.release(l.request_id)
             elif l.state in (L.OCCUPIED, L.UNKNOWN):
+                a.require_active_on(l)
                 self._adjudicate(track_id, channel_reachable)
             if self.broker:
                 self.broker.changes(before)
@@ -369,9 +385,7 @@ class Reconciler:
                     result=doc.artifacts if state is A.SUCCEEDED else (),
                     resume_anchor=anchor
                     or (
-                        t.resume_anchor
-                        if a.checkpoint_seq < doc.seq
-                        else a.resume_from
+                        t.resume_anchor if a.checkpoint_seq < doc.seq else a.resume_from
                     ),
                 )
                 a = replace(a, terminal=doc, error_signature=doc.error_signature)
@@ -409,9 +423,137 @@ class Reconciler:
                 return
             t, a, lease = self.store.current(key)
             state = A.UNKNOWN
+        if (
+            state in (A.SUCCEEDED, A.STOPPED)
+            and lease.owner_attempt_id == a.attempt_id
+            and self._start_recycle(t, replace(a, state=state), lease)
+        ):
+            return
         target = (
             L.RELEASE_PENDING if AttemptStateMachine.is_terminal(state) else L.UNKNOWN
         )
         if lease.state not in (target, L.RELEASED):
             lease = lease.transition(target)
         self.store.save(track=t, attempt=replace(a, state=state), lease=lease)
+
+    def _start_recycle(self, t: TrackRecord, a: AttemptRecord, l: LeaseRecord) -> bool:
+        target = self.resolver.resolve(t.target_id)
+        with self.store.lock:
+            d = self.store.data
+            queued = any(
+                q.target_id == t.target_id
+                and q.affinity_request_id in (None, l.request_id)
+                for q in d.relay_queue
+            )
+            if (
+                d.targets[t.target_id].state is not TargetState.ACTIVE
+                or not (l.reuse_enabled or queued)
+                or not target.idle_ttl_s
+                or not l.idle_ttl_s
+                or not l.descriptor
+                or (
+                    l.descriptor.expires_at_s is not None
+                    and l.descriptor.expires_at_s <= time.time() + 120
+                )
+            ):
+                return False
+        try:
+            if (
+                not target.provider.capabilities().supports_recycle
+                or target.provider.inspect(l.descriptor.lease_id).state is not P.RUNNING
+            ):
+                return False
+            with self.store.mutex("billing", l.billing_scope):
+                self.resolver._refresh(target)
+                closed = self.resolver.ledger.for_scope(l.billing_scope).close_segment(
+                    t, a, target
+                )
+        except BudgetExceededError:
+            with self.store.lock:
+                current = self.store.data.leases[l.request_id]
+                a.require_active_on(current)
+                self.store.save(
+                    track=t, attempt=a, lease=current.transition(L.RELEASE_PENDING)
+                )
+            self.release(l.request_id)
+            return True
+        except (OSError, MlOrchError, RuntimeError, ValueError):
+            return False
+        self.reconcile_lease(closed.request_id)
+        return True
+
+    def reconcile_lease(self, request_id: str) -> LeaseRecord:
+        with self.store.request_os_lock(request_id):
+            with self.store.lock:
+                l = self.store.data.leases[request_id]
+            if l.state is L.RELEASE_PENDING:
+                return self.release(request_id)
+            if l.state is not L.RECYCLING:
+                return l
+            target = self.resolver.resolve(l.target_id)
+            try:
+                if (
+                    not l.descriptor
+                    or not l.handoff
+                    or not l.last_attempt_id
+                    or not l.hardware_profile
+                    or l.recycle_started_at_s is None
+                    or time.time() - l.recycle_started_at_s > target.recycle_timeout_s
+                    or time.time() > l.handoff.deadline_s
+                    or not target.provider.capabilities().supports_recycle
+                ):
+                    raise GenerationConflictError("expired recycle intent")
+                key = l.descriptor.lease_id
+                config = target.bootstrap_config or self.resolver.bootstrap_config
+                env = dict(config.env)
+                for name in (
+                    "ML_ORCH_ATTEMPT_ID",
+                    "ML_ORCH_GENERATION",
+                    "ML_ORCH_TRACK_ID",
+                ):
+                    env.pop(name, None)
+                env.update(ML_ORCH_LEASE_ID=key, ML_ORCH_LEASE_EPOCH=str(l.lease_epoch))
+                if l.descriptor.gpu_ids:
+                    env["ML_ORCH_GPU_IDS"] = env["CUDA_VISIBLE_DEVICES"] = ",".join(
+                        l.descriptor.gpu_ids
+                    )
+                expiry = l.descriptor.expires_at_s
+                if expiry is not None:
+                    env["ML_ORCH_LEASE_EXPIRES_AT_S"] = str(expiry)
+                self.resolver.broker.disconnect(key, target_id=l.target_id)
+                target.provider.recycle(key, replace(config, env=env))
+                self.resolver._probe(l, l.hardware_profile)
+                now = time.time()
+                until = now + min(l.idle_ttl_s, target.idle_ttl_s)
+                if expiry is not None:
+                    until = min(until, expiry - 60)
+                with self.store.lock:
+                    d = self.store.data
+                    if (
+                        until <= now
+                        or now > l.handoff.deadline_s
+                        or d.targets[l.target_id].state is not TargetState.ACTIVE
+                    ):
+                        raise GenerationConflictError()
+                    current = d.leases[request_id]
+                    if current.handoff != l.handoff or current.state is not L.RECYCLING:
+                        return current
+                    idle = replace(
+                        current.transition(L.IDLE),
+                        idle_since_s=now,
+                        idle_until_s=until,
+                        handoff=None,
+                        recycle_started_at_s=None,
+                    )
+                    self.store.save(
+                        lease=idle,
+                        attempt=replace(d.attempts[l.last_attempt_id], detached=True),
+                    )
+                    return idle
+            except Exception:  # noqa: BLE001 - fail closed on any provider error
+                with self.store.lock:
+                    current = self.store.data.leases[request_id]
+                    if current.state is not L.RECYCLING or current.handoff != l.handoff:
+                        return current
+                    self.store.save(lease=current.transition(L.RELEASE_PENDING))
+                return self.release(request_id)

@@ -32,6 +32,9 @@ class ComputeCapabilities(Message):
     supports_subreaper: bool
     supports_negative_oom_adj: bool
     allocation: AllocationCapabilities
+    supports_recycle: bool = False
+    supports_idle_watchdog: bool = False
+    supports_input_cache: bool = False
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -57,6 +60,7 @@ class GPUInfo(Message):
     model: Name
     free_memory_bytes: Count
     healthy: bool
+    total_memory_bytes: Count | None = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +110,7 @@ class ComputeProvider(Protocol):
         """Return a descriptor matching request_id."""
         ...
 
+    def recycle(self, lease_id: str, config: NodeBootstrapConfig) -> None: ...
     def bootstrap(self, lease_id: str, config: NodeBootstrapConfig) -> None: ...
     def estimate_rate_per_hour(self, hw_req: HardwareRequirement) -> float: ...
     def inspect(self, lease_id: str) -> LeaseInspection: ...

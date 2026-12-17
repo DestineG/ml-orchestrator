@@ -196,6 +196,7 @@ def test_workload(tmp_path: Path) -> None:
         w.JOB_SPEC_SHA256: "d" * 64,
         w.JOB_RESULT_FILE: "result",
     }
+    assert replace(env, gpu_count=0).to_env() == {**env.to_env(), w.JOB_GPU_COUNT: "0"}
     assert (w.EXIT_OK, w.EXIT_GRACEFUL_STOP, w.EXIT_HARDWARE_INCOMPATIBLE) == (
         0,
         75,
@@ -233,7 +234,7 @@ def test_unpublished(name: str) -> None:
 
 
 def test_control_and_errors() -> None:
-    assert len(LeaseState) == 8
+    assert len(LeaseState) == 9
     roundtrip(
         TrackState("t", "a" * 64, 1, AttemptState.FROZEN_CONFLICT, target_id="colab"),
         SemanticEvent(

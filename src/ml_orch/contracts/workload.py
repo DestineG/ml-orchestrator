@@ -23,6 +23,14 @@ JOB_GENERATION = "JOB_GENERATION"
 JOB_SPEC_SHA256 = "JOB_SPEC_SHA256"
 JOB_RESULT_FILE = "JOB_RESULT_FILE"
 
+JOB_CPU_MILLICORES = "JOB_CPU_MILLICORES"
+JOB_RAM_LIMIT_BYTES = "JOB_RAM_LIMIT_BYTES"
+JOB_RAM_AVAILABLE_BYTES = "JOB_RAM_AVAILABLE_BYTES"
+JOB_GPU_COUNT = "JOB_GPU_COUNT"
+JOB_GPU_VRAM_TOTAL_BYTES = "JOB_GPU_VRAM_TOTAL_BYTES"
+JOB_GPU_VRAM_FREE_BYTES = "JOB_GPU_VRAM_FREE_BYTES"
+JOB_SHM_FREE_BYTES = "JOB_SHM_FREE_BYTES"
+
 EXIT_OK = 0
 EXIT_GRACEFUL_STOP = 75
 EXIT_HARDWARE_INCOMPATIBLE = 78
@@ -40,11 +48,19 @@ class WorkloadEnv(Message):
     generation: Positive
     spec_sha256: Digest
     result_file: Name
+    cpu_millicores: Count | None = None
+    ram_limit_bytes: Count | None = None
+    ram_available_bytes: Count | None = None
+    gpu_count: Count | None = None
+    gpu_vram_total_bytes: Count | None = None
+    gpu_vram_free_bytes: Count | None = None
+    shm_free_bytes: Count | None = None
 
     def to_env(self) -> dict[str, str]:
         return {
             "JOB_" + k.upper(): str(v) if v is not None else ""
             for k, v in self.to_dict().items()
+            if v is not None or k == "resume_from"
         }
 
 

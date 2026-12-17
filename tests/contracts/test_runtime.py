@@ -207,7 +207,9 @@ def test_supervisor_evidence() -> None:
 
 def test_scientific_hash() -> None:
     expected = compute_spec_sha256(SPEC)
-    assert len(expected) == 64
+    assert (
+        expected == "0cd25572761e26005942cb90571c116be02c582114e47ea63724f1ce62587aa6"
+    )
     assert (
         replace(
             START.body,
@@ -352,7 +354,7 @@ def test_queries_and_receipts() -> None:
         "limit": "65536",
     }
     assert replace(logs, stream_id="s").to_query_params()["stream_id"] == "s"
-    assert api.PROTOCOL_VERSION == "1.0-rc2"
+    assert api.PROTOCOL_VERSION == "1.1"
     assert STOP.body.stop_reason == "user_stop"
     assert (
         api.StartJobResponse(FENCE, AttemptState.RUNNING).state is AttemptState.RUNNING
@@ -428,7 +430,19 @@ def test_lab_drive_state_budget() -> None:
         fence=api.GenerationFence("lab-ssh-545server2-" + "a" * 36, "b" * 36, 123),
         latest_object_ref=ref,
         latest_manifest_id="1" + "m" * 32,
-        telemetry=api.Telemetry(89.1, 16_000_000_000, 1, 1000),
+        telemetry=api.Telemetry(
+            89.1,
+            16_000_000_000,
+            1,
+            1000,
+            42,
+            250,
+            9000000000,
+            16000000000,
+            4000,
+            17000000000,
+            120,
+        ),
         error_signature="界" * 256,
     )
     assert len(state.to_json()) < 2048

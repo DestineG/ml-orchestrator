@@ -27,7 +27,7 @@ from ml_orch.contracts.errors import (
 )
 from ml_orch.contracts.spec_policy import SemanticEvent, TrackState
 
-from .ledger import ControlStateStore
+from .ledger import BudgetLedger, ControlStateStore
 from .state_machines import AttemptStateMachine
 from .targets import TargetResolver
 
@@ -220,19 +220,13 @@ class HttpBroker:
         self, lease_id: str, fence: api.GenerationFence, *, log_offset: int | None = 0
     ) -> api.RuntimeStateResponse | None:
         with self.store.lock:
-            track = next(
-                (
-                    t
-                    for t in self.store.data.tracks.values()
-                    if t.attempt_id == fence.attempt_id
-                ),
-                None,
-            )
-            if not track or lease_id != fence.lease_id:
+            attempt = self.store.data.attempts.get(fence.attempt_id)
+            if not attempt or not attempt.track_id or lease_id != fence.lease_id:
                 raise GenerationConflictError()
-            key = track.track_id
+            key = attempt.track_id
         with self.store.track_lock(key):
             t, a, lease = self.store.current(key)
+            a.require_active_on(lease)
             cursor = (t.target_id, fence)
             fence.require_current(a.fence(lease))
             if AttemptStateMachine.is_terminal(a.state):
@@ -285,7 +279,12 @@ class HttpBroker:
                     and a.pending_reservation is not None
                 ):
                     t = replace(t, policy=a.pending_policy.body.policy)
-                    lease = replace(lease, initial_reservation=a.pending_reservation)
+                    lease = lease.with_cap(a.pending_reservation)
+                    if self.resolver:
+                        lease = BudgetLedger._configure(
+                            lease, t, self.resolver.resolve(t.target_id)
+                        )
+                    a = replace(a, reserved_budget=a.pending_reservation)
                     confirmed = True
                 elif (
                     state.policy_rev == t.policy.policy_rev
@@ -296,7 +295,8 @@ class HttpBroker:
                     )
                 ):
                     # An old revision is conclusive only once mutations are frozen.
-                    lease = replace(lease, initial_reservation=a.previous_reservation)
+                    lease = lease.with_cap(a.previous_reservation)
+                    a = replace(a, reserved_budget=a.previous_reservation)
                     confirmed = True
                 if confirmed:
                     a = a.clear_pending_policy()

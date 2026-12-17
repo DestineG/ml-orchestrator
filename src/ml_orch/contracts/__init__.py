@@ -1,4 +1,4 @@
-"""Interface v1.0-rc2. Shared strict JSON codec and schema vocabulary."""
+"""Interface v1.1. Shared strict JSON codec and schema vocabulary."""
 
 from __future__ import annotations
 
@@ -247,3 +247,15 @@ class Message:
         if cls.max_bytes is not None:
             result["x-maxBytes"] = cls.max_bytes
         return result
+
+
+# Re-export after defining the codec used by these DTOs.
+from .spec_policy import RelayPlacement as RelayPlacement
+from .spec_policy import UsageSummary as UsageSummary
+from .workload import JOB_CPU_MILLICORES as JOB_CPU_MILLICORES
+from .workload import JOB_GPU_COUNT as JOB_GPU_COUNT
+from .workload import JOB_GPU_VRAM_FREE_BYTES as JOB_GPU_VRAM_FREE_BYTES
+from .workload import JOB_GPU_VRAM_TOTAL_BYTES as JOB_GPU_VRAM_TOTAL_BYTES
+from .workload import JOB_RAM_AVAILABLE_BYTES as JOB_RAM_AVAILABLE_BYTES
+from .workload import JOB_RAM_LIMIT_BYTES as JOB_RAM_LIMIT_BYTES
+from .workload import JOB_SHM_FREE_BYTES as JOB_SHM_FREE_BYTES

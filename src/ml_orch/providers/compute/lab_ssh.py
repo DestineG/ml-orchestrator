@@ -35,6 +35,7 @@ from ml_orch.contracts.errors import (
     AllocationAmbiguousError,
     HardwareIncompatibleError,
     TargetUnavailableError,
+    UnsupportedCapabilityError,
 )
 
 
@@ -659,6 +660,9 @@ class LabSSHProvider:
             time.time(),
             tuple(GPUInfo(i, model, free, True) for i, model, free in devices),
         )
+
+    def recycle(self, lease_id: str, config: NodeBootstrapConfig) -> None:
+        raise UnsupportedCapabilityError("recycle implemented in M3.2")
 
     def bootstrap(self, lease_id: str, config: NodeBootstrapConfig) -> None:
         if not self._rpc(

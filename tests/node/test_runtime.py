@@ -157,7 +157,10 @@ def test_http(tmp_path: Path) -> None:
         http("GET", "/state?" + query, 404)
         http("POST", "/jobs", 400, request.body)
         http("POST", "/jobs", 400, request.body, "invalid token")
+        assert health.lease_epoch == 0 and health.bound_fence is None
+        http("POST", "/jobs", 409, replace(request.body, lease_epoch=1), "stale")
         receipt = http("POST", "/jobs", 202, request.body, "start")
+        assert HealthzResponse.from_json(http("GET", "/healthz", 200)).bound_fence == F
         hard = svc.wal["hard_deadline_mono_s"]
         assert receipt == http("POST", "/jobs", 202, request.body, "start")
         http("POST", "/jobs", 409, request.body, "other")
@@ -177,10 +180,12 @@ def test_http(tmp_path: Path) -> None:
             and state.telemetry.global_step == 7
         )
         wait(
-            lambda: "started"
-            in LogsResponse.from_json(
-                http("GET", "/logs?" + query + "&offset=0&limit=65536", 200)
-            ).data
+            lambda: (
+                "started"
+                in LogsResponse.from_json(
+                    http("GET", "/logs?" + query + "&offset=0&limit=65536", 200)
+                ).data
+            )
         )
         log = LogsResponse.from_json(
             http("GET", "/logs?" + query + "&offset=0&limit=65536", 200)

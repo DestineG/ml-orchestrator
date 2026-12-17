@@ -248,6 +248,7 @@ class RuntimeService:
         storage_proxy: StorageProxyClient,
         *,
         lease_id: str | None = None,
+        lease_epoch: int = 0,
         expected_lease_id: str | None = None,
         expected_track_id: str | None = None,
         expected_attempt_id: str | None = None,
@@ -273,6 +274,7 @@ class RuntimeService:
         self.wal_path = self.root / "runtime_wal.json"
         self.lock_path = self.root / "job.lock"
         self.proxy = storage_proxy
+        self.lease_epoch = lease_epoch
         self.lease_id = expected_lease_id or lease_id or os.getenv("ML_ORCH_LEASE_ID")
         self.track_id = expected_track_id or os.getenv("ML_ORCH_TRACK_ID")
         self.attempt_id = expected_attempt_id or os.getenv("ML_ORCH_ATTEMPT_ID")
@@ -323,6 +325,7 @@ class RuntimeService:
     def _check_binding(self, body: StartJobBody) -> None:
         f = body.fence
         for expected, actual in (
+            (self.lease_epoch, body.lease_epoch),
             (self.lease_id, f.lease_id),
             (self.track_id, body.track_id),
             (self.attempt_id, f.attempt_id),
@@ -430,6 +433,8 @@ class RuntimeService:
             time.time(),
             self.release,
             PROTOCOL_VERSION,
+            self.lease_epoch,
+            self.body.fence if self.wal else None,
         )
 
     def _current(self, fence: GenerationFence) -> None:
@@ -644,8 +649,8 @@ class RuntimeService:
                 "stopped_before_launch": w.get("early", False),
             }
             for optional in (
-                "latest_object_ref",
                 "telemetry",
+                "latest_object_ref",
                 "error_signature",
                 "latest_manifest_id",
                 "latest_manifest_sha256",
@@ -1383,6 +1388,7 @@ def main() -> None:
         service = RuntimeService(
             args.state_dir,
             UnixSocketStorageProxyClient(args.socket, timeout_s=args.socket_timeout),
+            lease_epoch=int(os.getenv("ML_ORCH_LEASE_EPOCH", "0")),
             prepare_timeout_s=args.prepare_timeout,
         )
     else:
@@ -1409,6 +1415,7 @@ def main() -> None:
         service = LocalService(
             args.state_dir,
             StorageProxyCore(backend, initial),
+            lease_epoch=int(os.getenv("ML_ORCH_LEASE_EPOCH", "0")),
             prepare_timeout_s=args.prepare_timeout,
         )
     try:

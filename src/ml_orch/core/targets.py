@@ -37,6 +37,10 @@ class ExecutionTarget:
     drain_timeout_s: int = 60
     safety_buffer: float = 0.0
     startup_margin_s: float = 0.0
+    idle_ttl_s: int = 120
+    idle_watchdog_margin_s: float = 120.0
+    recycle_timeout_s: float = 180.0
+    max_active_leases: int | None = None
 
     def __post_init__(self) -> None:
         caps = self.provider.capabilities()
@@ -66,9 +70,21 @@ class ExecutionTarget:
             any(
                 not math.isfinite(v) or v < 0
                 for v in (
+                    self.idle_watchdog_margin_s,
+                    self.recycle_timeout_s,
                     self.startup_margin_s,
                     self.safety_buffer,
                     self.drain_timeout_s,
+                )
+            )
+            or type(self.idle_ttl_s) is not int
+            or not 0 <= self.idle_ttl_s <= 3600
+            or self.recycle_timeout_s <= 0
+            or (
+                self.max_active_leases is not None
+                and (
+                    type(self.max_active_leases) is not int
+                    or self.max_active_leases < 1
                 )
             )
             or not 1 <= self.remote_port <= 65535
