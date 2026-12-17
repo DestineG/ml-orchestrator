@@ -1,0 +1,28 @@
+[build-system]
+requires = ["uv_build>=0.9,<0.12"]
+build-backend = "uv_build"
+
+[project]
+name = "ml-orchestrator"
+version = "1.0.0rc1"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.uv.build-backend]
+module-name = "ml_orch"
+
+[dependency-groups]
+dev = ["pytest>=8", "mypy>=1.14", "ruff", "jsonschema>=4.20", "types-jsonschema"]
+
+[tool.mypy]
+strict = true
+python_version = "3.10"
+
+[tool.ruff]
+target-version = "py310"
+
+[tool.ruff.lint]
+typing-extensions = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
