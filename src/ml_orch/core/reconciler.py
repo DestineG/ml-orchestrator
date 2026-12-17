@@ -48,13 +48,20 @@ def verify(storage: StorageBackend, ref: ObjectRef, *, read: bool = False) -> by
 
 
 def _verify_result(storage: StorageBackend, doc: ManifestDocument) -> None:
-    prefix = f"tracks/{doc.track_id}/attempts/{doc.attempt_id}/artifacts/"
+    attempt = f"tracks/{doc.track_id}/attempts/{doc.attempt_id}/"
+    prefix = attempt + "artifacts/"
     outputs: dict[str, ObjectRef] = {}
     for ref in doc.artifacts:
-        name = ref.uri.removeprefix(prefix)
+        # Runtime publishes the report beside the manifest. Older producers
+        # include it in artifacts. Both locations bind to one logical report.
+        if ref.uri == attempt + "result.json":
+            name = "result.json"
+        elif ref.uri.startswith(prefix):
+            name = ref.uri.removeprefix(prefix)
+        else:
+            raise StorageIntegrityError("foreign artifact URI")
         if (
-            not ref.uri.startswith(prefix)
-            or name in outputs
+            name in outputs
             or "\\" in name
             or any(part in ("", ".", "..") for part in name.split("/"))
         ):
