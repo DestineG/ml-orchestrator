@@ -18,6 +18,19 @@ from ml_orch.misc import atomic_output
 _Item = TypeVar("_Item")
 
 
+def _reject_nonfinite(value: str) -> None:
+    raise ValueError(f"nonfinite JSON value: {value}")
+
+
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
 def _atomic(path: Path, data: bytes) -> None:
     with atomic_output(path) as stream:
         stream.write(data)
@@ -34,16 +47,25 @@ def run_batched_sweep(
     Each callback receives the original item and returns a JSON value. Reuse the
     same IDs and inputs on resume. A cooperative stop raises SystemExit(75).
     """
-    if checkpoint_interval < 1:
+    if type(checkpoint_interval) is not int or checkpoint_interval < 1:
         raise ValueError("checkpoint_interval must be positive")
     env = os.environ
     ckpt = Path(env["JOB_CKPT"])
     progress = Path(env["JOB_PROGRESS_FILE"])
     stop = Path(env["JOB_STOP_FILE"])
     resume = env.get("JOB_RESUME_FROM")
-    results: dict[str, Any] = json.loads(Path(resume).read_bytes()) if resume else {}
+    results: dict[str, Any] = (
+        json.loads(
+            Path(resume).read_bytes(),
+            parse_constant=_reject_nonfinite,
+            object_pairs_hook=_unique,
+        )
+        if resume
+        else {}
+    )
     if not isinstance(results, dict):
         raise TypeError("invalid sweep checkpoint")
+    seen: set[str] = set()
     saved = len(results)
 
     def encoded() -> bytes:
@@ -63,12 +85,18 @@ def run_batched_sweep(
     check_stop()
     for item in items:
         key = item.get("id", item.get("item_id")) if isinstance(item, Mapping) else item
-        if not isinstance(key, (str, int)) or key == "":
+        if isinstance(key, bool) or not isinstance(key, (str, int)) or key == "":
             raise ValueError("expected a string or integer item ID")
-        if str(key) in results:
+        key_str = str(key)
+        if key_str in seen:
+            raise ValueError(f"duplicate sweep item ID: {key_str}")
+        seen.add(key_str)
+        if key_str in results:
             continue
         check_stop()
-        results[str(key)] = worker_fn(item)
+        val = worker_fn(item)
+        json.dumps(val, allow_nan=False, sort_keys=True)
+        results[key_str] = val
         step = len(results)
         _atomic(progress, ProgressReport(step, 0, {"completed": float(step)}).to_json())
         if step % checkpoint_interval == 0:

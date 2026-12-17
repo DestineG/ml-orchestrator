@@ -5,13 +5,16 @@ from __future__ import annotations
 import hashlib
 import http.client as http
 import json
+import math
 import os
+import select
 import ssl
 import tempfile
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import urlencode, urlsplit
@@ -60,14 +63,20 @@ def _check(response: http.HTTPResponse, expected: int) -> None:
         raise StorageConflictError()
     if code == 429:
         raise StorageRateLimitError()
-    if code >= 500:
+    if code == 408 or code >= 500:
         raise OSError(f"LAN storage HTTP {code}")
     raise _Rejected(f"unexpected LAN storage HTTP {code}")
 
 
 def _json(response: http.HTTPResponse) -> dict[str, Any]:
     try:
-        data = json.loads(response.read())
+        limit = 16 * 1024 * 1024
+        raw = response.read(limit + 1)
+        if len(raw) > limit:
+            raise StorageIntegrityError("oversized JSON response")
+        if response.length:
+            raise http.IncompleteRead(raw, response.length)
+        data = json.loads(raw)
         if not isinstance(data, dict):
             raise StorageIntegrityError()
         return data
@@ -112,14 +121,18 @@ class LanHttpStorageBackend:
             or url.fragment
         ):
             raise ValueError("invalid LAN storage URL")
-        if max_retries < 0 or base_backoff_s < 0:
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError("invalid timeout")
+        if max_retries < 0 or not math.isfinite(base_backoff_s) or base_backoff_s < 0:
             raise ValueError("invalid retry policy")
         self._host = url.hostname
         self._port = url.port
         self._secure = url.scheme == "https"
         self._prefix = url.path.rstrip("/")
         self._auth = "Bearer " + validate_token(token)
-        self.namespace_id = namespace_id if namespace_id is not None else ""
+        self.namespace_id = (
+            validate_id(namespace_id) if namespace_id is not None else ""
+        )
         self._timeout = timeout_s
         self._context = ssl_context
         self._retries = max_retries
@@ -159,6 +172,8 @@ class LanHttpStorageBackend:
                 )
             try:
                 return action(conn, attempt)
+            except FileNotFoundError:
+                raise
             except _Rejected as exc:
                 raise OSError(str(exc)) from exc
             except (OSError, http.HTTPException) as exc:
@@ -178,9 +193,22 @@ class LanHttpStorageBackend:
         size: int = 0,
     ) -> http.HTTPResponse:
         headers = {"Authorization": self._auth, "Content-Length": str(size)}
+
+        def upload(blocks: Iterator[bytes]) -> Iterator[bytes]:
+            for block in blocks:
+                # A final response may arrive before the body is complete.
+                if conn.sock and select.select([conn.sock], [], [], 0)[0]:
+                    break
+                yield block
+
         try:
-            conn.request(method, self._prefix + "/v1/" + path, body, headers)
-        except (BrokenPipeError, ConnectionResetError):
+            conn.request(
+                method,
+                self._prefix + "/v1/" + path,
+                upload(body) if body is not None and not self._secure else body,
+                headers,
+            )
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             # An early rejection (e.g. 401 or 413) can close the upload socket.
             if body is None:
                 raise
@@ -255,9 +283,11 @@ class LanHttpStorageBackend:
         def upload(conn: http.HTTPConnection, attempt: int) -> ObjectRef:
             digest = hashlib.sha256()
 
+            remaining = size
+
             def chunks() -> Iterator[bytes]:
+                nonlocal remaining
                 with source.open("rb") as stream:
-                    remaining = size
                     while remaining:
                         block = stream.read(min(_CHUNK, remaining))
                         if not block:
@@ -269,10 +299,18 @@ class LanHttpStorageBackend:
                         raise StorageIntegrityError("source grew")
 
             with self._request(conn, "PUT", path, chunks(), size) as response:
+                retry_conflict = (
+                    response.status == 409 and object_id is None and attempt > 0
+                )
+                if retry_conflict and remaining:
+                    digest = hashlib.sha256()
+                    remaining = size
+                    for _ in chunks():
+                        pass
                 expected = ObjectRef(
                     "lan_http", oid, uri, None, size, digest.hexdigest(), packaging
                 )
-                if response.status == 409 and object_id is None and attempt:
+                if retry_conflict:
                     if self.head(oid) == expected:
                         return expected
                     raise StorageConflictError()
@@ -289,10 +327,14 @@ class LanHttpStorageBackend:
 
         def download(conn: http.HTTPConnection, attempt: int) -> None:
             with self._request(conn, "GET", path) as response:
+                if response.status == 404:
+                    raise FileNotFoundError(ref.object_id)
                 _check(response, 200)
                 digest = hashlib.sha256()
                 with atomic_output(dest) as out:
                     while chunk := response.read(_CHUNK):
+                        if out.tell() + len(chunk) > ref.size:
+                            raise StorageIntegrityError("oversized object")
                         out.write(chunk)
                         digest.update(chunk)
                     if remaining := getattr(response, "length", None):
@@ -316,7 +358,6 @@ class LanHttpStorageBackend:
         self._retry(remove)
 
     def list(self, prefix: str) -> ListResult:
-        seen: set[str] = set()
         cursor = ""
         incomplete = False
         items: list[ListedObject] = []
@@ -340,14 +381,12 @@ class LanHttpStorageBackend:
             next_cursor = page["next_cursor"]
             if next_cursor is None:
                 return ListResult(tuple(items), incomplete)
-            if (
-                not isinstance(next_cursor, str)
-                or not next_cursor
-                or next_cursor in seen
-            ):
-                raise StorageIntegrityError("invalid listing cursor")
+            try:
+                if validate_id(next_cursor) <= cursor:
+                    raise ValueError
+            except ValueError as exc:
+                raise StorageIntegrityError("invalid listing cursor") from exc
             cursor = next_cursor
-            seen.add(cursor)
 
     def commit_manifest(
         self,
@@ -371,6 +410,7 @@ def lan_node_bootstrap_config(
     base_url: str,
     token: str | None = None,
     token_file: Path | None = None,
+    unlink_token_file: bool = False,
     namespace_id: str | None = None,
     read_prefixes: tuple[str, ...] = ("inputs", "tracks"),
     state_dir: Path | None = None,
@@ -386,8 +426,10 @@ def lan_node_bootstrap_config(
         env["ML_ORCH_STORAGE_TOKEN"] = validate_token(token)
     if token_file is not None:
         env["ML_ORCH_STORAGE_TOKEN_FILE"] = token_file.as_posix()
+        if unlink_token_file:
+            env["ML_ORCH_STORAGE_TOKEN_UNLINK"] = "1"
     if namespace_id is not None:
-        env["ML_ORCH_STORAGE_NAMESPACE_ID"] = namespace_id
+        env["ML_ORCH_STORAGE_NAMESPACE_ID"] = validate_id(namespace_id)
     if state_dir is not None:
         env["ML_ORCH_STATE_DIR"] = state_dir.as_posix()
     if port is not None:
@@ -425,11 +467,19 @@ def run_lan_node() -> None:
     policy = StorageProxyPolicy(
         "lan_http",
         attempt,
-        (str(state_dir.resolve()),),
+        (str(state_dir.resolve() / ".idle"),),
         f"tracks/{track}/attempts/{attempt}",
         prefixes,
     )
-    service = RuntimeService(state_dir, StorageProxyCore(storage, policy))
+
+    class LanService(RuntimeService):
+        def _bind(self) -> None:
+            super()._bind()
+            self.proxy = StorageProxyCore(
+                storage, replace(policy, local_path_allowlist=(str(self.work),))
+            )
+
+    service = LanService(state_dir, StorageProxyCore(storage, policy))
     try:
         with service.http_server(
             "127.0.0.1", int(env.get("ML_ORCH_PORT", "8080"))

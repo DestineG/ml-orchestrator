@@ -13,9 +13,12 @@ import math
 import os
 import re
 import shutil
+import socket
+import stat
 import sys
 import threading
 import time
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import BinaryIO, cast
@@ -61,7 +64,7 @@ def _lock(stream: BinaryIO) -> None:
 
 class LanStorageServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
 
     def __init__(
         self,
@@ -72,7 +75,15 @@ class LanStorageServer(ThreadingHTTPServer):
         port: int = 0,
         namespace_id: str | None = None,
         max_object_bytes: int = _MAX,
+        max_connections: int = 64,
     ):
+        if max_object_bytes <= 0 or max_connections <= 0:
+            raise ValueError("storage limits must be positive")
+        if Path(data_dir).is_symlink():
+            raise ValueError("symlink data directory")
+        self._slots = threading.Semaphore(max_connections)
+        self._handlers: set[threading.Thread] = set()
+        self._deferred: set[Path] = set()
         self.root = Path(data_dir).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self._auth = ("Bearer " + validate_token(token)).encode()
@@ -94,15 +105,51 @@ class LanStorageServer(ThreadingHTTPServer):
         self.port = self.server_port
         self.url = f"http://{host}:{self.port}"
 
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+    def process_request(
+        self,
+        request: socket.socket | tuple[bytes, socket.socket],
+        client_address: tuple[str, int],
+    ) -> None:
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(
+        self,
+        request: socket.socket | tuple[bytes, socket.socket],
+        client_address: tuple[str, int],
+    ) -> None:
+        thread = threading.current_thread()
+        with self.guard:
+            self._handlers.add(thread)
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self.guard:
+                self._handlers.remove(thread)
+            self._slots.release()
+
     def _restore(self, namespace: str | None) -> None:
         for folder in ("tmp", "meta", "objects"):
-            (self.root / folder).mkdir(exist_ok=True)
-        for path in (self.root / "tmp").iterdir():
-            if path.suffix in (".part", ".meta"):
-                path.unlink()
+            directory = self.root / folder
+            if directory.is_symlink():
+                raise ValueError("symlink storage directory")
+            directory.mkdir(exist_ok=True)
         ns = self.root / ".namespace_id"
+        if ns.is_symlink():
+            raise ValueError("symlink namespace")
         if not ns.exists():
-            temp = self.root / "tmp" / "namespace.part"
+            temp = self.root / "tmp" / f"{uuid4().hex}.part"
             _write(
                 temp,
                 validate_id(
@@ -114,7 +161,16 @@ class LanStorageServer(ThreadingHTTPServer):
         self.namespace_id = validate_id(ns.read_text().strip())
         if namespace is not None and namespace != self.namespace_id:
             raise ValueError("storage namespace mismatch")
+        for path in (self.root / "tmp").iterdir():
+            if path.suffix in (".part", ".meta"):
+                path.unlink()
+        for folder in ("objects", "meta"):
+            for shard in (self.root / folder).iterdir():
+                if shard.is_symlink():
+                    raise ValueError("symlink storage shard")
         for shard in (self.root / "meta").iterdir():
+            if not shard.is_dir():
+                continue
             try:
                 for path in shard.iterdir():
                     if path.suffix != ".json":
@@ -122,6 +178,8 @@ class LanStorageServer(ThreadingHTTPServer):
                     try:
                         oid = validate_id(path.stem)
                         blob, meta = self.paths(oid)
+                        if path.is_symlink() or blob.is_symlink():
+                            raise ValueError("symlink object")
                         data = json.loads(path.read_bytes())
                         if not isinstance(data, dict) or set(data) != {
                             "object_id",
@@ -167,7 +225,7 @@ class LanStorageServer(ThreadingHTTPServer):
                 expected, meta = self.paths(blob.stem)
                 if expected == blob:
                     try:
-                        meta.stat()
+                        meta.lstat()
                     except FileNotFoundError:
                         blob.unlink()
                     except OSError:
@@ -197,11 +255,19 @@ class LanStorageServer(ThreadingHTTPServer):
         self.server_close()
         if self._thread:
             self._thread.join()
+        deadline = time.monotonic() + 1
+        with self.guard:
+            handlers = self._handlers.copy()
+        for thread in handlers:
+            thread.join(max(0, deadline - time.monotonic()))
         # Daemon handlers may still be receiving bytes. Fence further mutations.
         for lock in self.stripes:
             lock.acquire()
         try:
-            self._lock_file.close()
+            with self.guard:
+                for blob in self._deferred.copy():
+                    self._retry_unlink(blob)
+                self._lock_file.close()
         finally:
             for lock in self.stripes:
                 lock.release()
@@ -212,9 +278,11 @@ class LanStorageServer(ThreadingHTTPServer):
         with self.stripes[int(oid[:2], 16)]:
             if self._lock_file.closed:
                 raise OSError("server closed")
-            if meta.exists():
+            if os.path.lexists(meta):
                 return False
             for directory in (blob.parent, meta.parent):
+                if directory.is_symlink():
+                    raise OSError("symlink storage shard")
                 if not directory.exists():
                     directory.mkdir()
                     _sync_dir(directory.parent)
@@ -224,7 +292,9 @@ class LanStorageServer(ThreadingHTTPServer):
             temp = part.with_suffix(".meta")
             try:
                 _write(temp, json.dumps(data).encode())
-                os.replace(part, blob)
+                with self.guard:
+                    os.replace(part, blob)
+                    self._deferred.discard(blob)
                 _sync_dir(blob.parent)
                 if os.name == "posix":
                     try:
@@ -242,15 +312,28 @@ class LanStorageServer(ThreadingHTTPServer):
                     raise
                 with self.guard:
                     self.index[oid] = ref
+            except OSError:
+                if not os.path.lexists(meta) and not part.exists():
+                    blob.unlink(missing_ok=True)
+                raise
             finally:
                 temp.unlink(missing_ok=True)
             return True
+
+    def _retry_unlink(self, blob: Path) -> None:
+        # Caller holds guard so a replacement cannot inherit a pending delete.
+        if blob in self._deferred and not self._lock_file.closed:
+            with suppress(OSError):
+                blob.unlink(missing_ok=True)
+                self._deferred.remove(blob)
 
     def remove(self, oid: str) -> None:
         blob, meta = self.paths(oid)
         with self.stripes[int(oid[:2], 16)]:
             if self._lock_file.closed:
                 raise OSError("server closed")
+            if blob.parent.is_symlink() or meta.parent.is_symlink():
+                raise OSError("symlink storage shard")
             meta.unlink(missing_ok=True)
             try:
                 if meta.parent.exists():
@@ -258,11 +341,13 @@ class LanStorageServer(ThreadingHTTPServer):
             finally:
                 with self.guard:
                     self.index.pop(oid, None)
-            try:
-                blob.unlink(missing_ok=True)
-            except PermissionError:
-                if os.name != "nt":
-                    raise
+            with self.guard:
+                try:
+                    blob.unlink(missing_ok=True)
+                except PermissionError:
+                    if os.name != "nt":
+                        raise
+                    self._deferred.add(blob)
 
 
 class _HeaderReader:
@@ -282,13 +367,30 @@ class _HeaderReader:
 
 class _Handler(BaseHTTPRequestHandler):
     server: LanStorageServer
-    timeout = 60.0
+    raw_requestline: bytes
+    timeout = 15.0
 
     def parse_request(self) -> bool:
+        if len(self.raw_requestline.split()) == 2:
+            self.request_version = "HTTP/1.0"
+            self.requestline = self.raw_requestline.decode("latin1").rstrip()
+            with suppress(ConnectionError):
+                self._send(400)
+            return False
         original = self.rfile
         self.rfile = cast(io.BufferedIOBase, _HeaderReader(original))
         try:
-            return super().parse_request()
+            if not super().parse_request():
+                return False
+            if self.request_version == "HTTP/0.9" or not hasattr(
+                self.headers, "get_all"
+            ):
+                self.request_version = "HTTP/1.0"
+                with suppress(ConnectionError):
+                    self._send(400)
+                return False
+            self.connection.settimeout(60)
+            return True
         finally:
             self.rfile = original
 
@@ -303,8 +405,22 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(raw)
+        if code in (401, 413) and self.command == "PUT":
+            # Closing with unread upload bytes can reset the connection on
+            # Windows, destroying the status before the sender can read it.
+            with suppress(OSError):
+                self.connection.shutdown(socket.SHUT_WR)
+                deadline = time.monotonic() + 1
+                while (left := deadline - time.monotonic()) > 0:
+                    self.connection.settimeout(left)
+                    if not self.connection.recv(_CHUNK):
+                        break
 
     def _handle(self) -> None:
+        with suppress(ConnectionError):
+            self._dispatch()
+
+    def _dispatch(self) -> None:
         auth = self.headers.get_all("Authorization", [])
         if len(auth) != 1 or not hmac.compare_digest(
             auth[0].encode("latin1"), self.server._auth
@@ -332,7 +448,9 @@ class _Handler(BaseHTTPRequestHandler):
         except ConnectionError:
             # A peer that disconnected during streaming cannot receive an error.
             return
-        except (ValueError, TimeoutError):
+        except TimeoutError:
+            self._send(408)
+        except ValueError:
             self._send(400)
         except OSError as exc:
             self._send(507 if exc.errno == errno.ENOSPC else 500)
@@ -399,23 +517,45 @@ class _Handler(BaseHTTPRequestHandler):
                 ref = s.index.get(oid)
             if ref is None:
                 return self._send(500 if meta.exists() else 404)
-            if match[2]:
-                if not blob.is_file():
+            if blob.is_symlink() or blob.parent.is_symlink():
+                return self._send(500)
+            flags = (
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+            )
+            fd = os.open(blob, flags | getattr(os, "O_NONBLOCK", 0))
+        try:
+            with os.fdopen(fd, "rb", buffering=0) as stream:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
                     return self._send(500)
-                return self._send(200, ref.to_dict())
-            stream = blob.open("rb")
-        with stream:
-            self.send_response(200)
-            self.send_header("Content-Length", str(os.fstat(stream.fileno()).st_size))
-            self.send_header("X-Content-SHA256", ref.sha256)
-            self.end_headers()
-            shutil.copyfileobj(stream, self.wfile, _CHUNK)
+                if match[2]:
+                    digest = hashlib.sha256()
+                    actual_size = 0
+                    while block := stream.read(_CHUNK):
+                        digest.update(block)
+                        actual_size += len(block)
+                    observed = ref.to_dict()
+                    observed.update(size=actual_size, sha256=digest.hexdigest())
+                    return self._send(200, observed)
+                self.send_response(200)
+                self.send_header("Content-Length", str(st.st_size))
+                self.send_header("X-Content-SHA256", ref.sha256)
+                self.end_headers()
+                shutil.copyfileobj(stream, self.wfile, _CHUNK)
+        finally:
+            if os.name == "nt":
+                with s.guard:
+                    s._retry_unlink(blob)
 
     def _put(self, oid: str, uri: str, packaging: ObjectPackaging, size: int) -> None:
         part = self.server.root / "tmp" / f"{oid}.{uuid4().hex}.part"
         digest = hashlib.sha256()
+        with self.server.guard:
+            if self.server._lock_file.closed:
+                raise OSError("server closed")
+            staged = part.open("xb")
         try:
-            with part.open("xb") as out:
+            with staged as out:
                 remaining = size
                 while remaining:
                     chunk = self.rfile.read(min(_CHUNK, remaining))
@@ -447,11 +587,8 @@ def main() -> None:
     parser.add_argument("--max-object-bytes", type=int, default=_MAX)
     parser.add_argument("--token-file", type=Path)
     args = parser.parse_args()
-    token = (
-        read_token(args.token_file)
-        if args.token_file
-        else os.environ.pop("ML_ORCH_STORAGE_TOKEN", "")
-    )
+    env_token = os.environ.pop("ML_ORCH_STORAGE_TOKEN", "")
+    token = read_token(args.token_file) if args.token_file else env_token
     server = LanStorageServer(
         args.data_dir,
         token,

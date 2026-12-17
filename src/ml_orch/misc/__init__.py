@@ -28,22 +28,27 @@ def validate_uri(uri: str) -> None:
 
 
 def validate_token(token: str) -> str:
-    if not token or not token.isascii() or not token.isprintable():
-        raise ValueError("expected printable ASCII token")
+    if not isinstance(token, str) or not re.fullmatch(r"[\x21-\x7e]+", token):
+        raise ValueError("expected visible ASCII token")
     return token
 
 
 def read_token(path: Path) -> str:
+    if not hasattr(os, "O_NOFOLLOW") and path.is_symlink():
+        raise PermissionError("token file cannot be a symlink")
     fd = os.open(
         path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     )
-    with os.fdopen(fd, "r", encoding="ascii") as stream:
+    with os.fdopen(fd, "rb", buffering=0) as stream:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or (
             os.name == "posix" and stat.S_IMODE(info.st_mode) != 0o600
         ):
             raise PermissionError("expected a regular 0600 token file")
-        return validate_token(stream.read().rstrip("\r\n"))
+        raw = stream.read(4097)
+        if len(raw) > 4096:
+            raise ValueError("token file too large")
+        return validate_token(raw.decode("ascii").rstrip("\r\n"))
 
 
 @contextmanager
@@ -58,6 +63,13 @@ def atomic_output(path: Path) -> Iterator[IO[bytes]]:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp, path)
+        temp = None
+        if os.name == "posix":
+            fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)

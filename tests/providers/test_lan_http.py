@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -28,7 +28,9 @@ from ml_orch.contracts.errors import (
 from ml_orch.contracts.spec_policy import ExperimentPolicy, ExperimentSpec
 from ml_orch.contracts.storage import ObjectRef, StorageProxyPolicy
 from ml_orch.core import LocalControlService
+from ml_orch.core.reconciler import verify
 from ml_orch.misc import read_token
+from ml_orch.misc.batched_sweep import run_batched_sweep
 from ml_orch.misc.lan_storage_server import LanStorageServer, _Handler
 from ml_orch.node.runtime_service import RuntimeService
 from ml_orch.node.storage_proxy import StorageProxyCore
@@ -95,7 +97,7 @@ def test_stream(
         assert sync.call_count >= 2
         sync.reset_mock()
         client.get_file(ref, str(dest))
-        sync.assert_called_once()
+        assert sync.call_count == (2 if os.name == "posix" else 1)
         assert replace.call_args.args[1] == dest
     assert dest.read_bytes() == raw
     server.paths(ref.object_id)[0].write_bytes(b"x" * len(raw))
@@ -199,7 +201,7 @@ def test_auth(server: LanStorageServer, monkeypatch: pytest.MonkeyPatch) -> None
     with conn.getresponse() as response:
         assert response.status == 401
     conn.close()
-    for invalid in ("", "bad\n", "\u00f1"):
+    for invalid in ("", "   ", "a b", "bad\n", "\u00f1"):
         with pytest.raises(ValueError):
             LanHttpStorageBackend(server.url, invalid)
     with pytest.raises(ValueError):
@@ -212,6 +214,7 @@ def test_auth(server: LanStorageServer, monkeypatch: pytest.MonkeyPatch) -> None
         (302, OSError),
         (403, StorageAuthExpiredError),
         (429, StorageRateLimitError),
+        (408, OSError),
         (507, OSError),
     ],
 )
@@ -233,7 +236,7 @@ def test_status(
     monkeypatch.setattr(_Handler, "do_GET", reject)
     with pytest.raises(error):
         client.info()
-    assert hits == ["/v1/info"] * (2 if status == 507 else 1)
+    assert hits == ["/v1/info"] * (2 if status in (408, 507) else 1)
 
 
 def test_validation(
@@ -314,7 +317,8 @@ def test_disk_failure(
         pytest.raises(OSError, match="500"),
     ):
         client.put_file(source, "disk", object_id=key)
-    assert blob.exists() and not meta.exists() and client.head(key) is None
+    assert not blob.exists() and not meta.exists() and client.head(key) is None
+    blob.touch()  # Simulate a hard crash that skipped exception cleanup.
     server.close()
     for suffix in ("part", "meta"):
         (server.root / "tmp" / f"{key}.crash.{suffix}").touch()
@@ -340,13 +344,15 @@ def test_bootstrap(
         path.chmod(0o600)
         with pytest.raises(OSError):
             read_token(link)
-    cfg = lan_node_bootstrap_config(base_url=server.url, token_file=path)
+    cfg = lan_node_bootstrap_config(
+        base_url=server.url, token_file=path, unlink_token_file=True
+    )
     assert not {"ML_ORCH_STATE_DIR", "ML_ORCH_PORT"}.intersection(cfg.env)
     assert cfg.env["ML_ORCH_STORAGE_TOKEN_FILE"] == path.as_posix()
     for key, value in cfg.env.items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("ML_ORCH_STORAGE_TOKEN", raising=False)
-    monkeypatch.setenv("ML_ORCH_STORAGE_TOKEN_UNLINK", "1")
+    assert cfg.env["ML_ORCH_STORAGE_TOKEN_UNLINK"] == "1"
     monkeypatch.setenv("ML_ORCH_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("ML_ORCH_TRACK_ID", "t")
     monkeypatch.setenv("ML_ORCH_ATTEMPT_ID", "a")
@@ -526,3 +532,127 @@ def test_missing_blob(
         client.head(ref.object_id)
     client.delete(ref)
     assert client.head(ref.object_id) is None
+
+
+@pytest.mark.parametrize("corrupt", [b"pay", b"qayload"])
+def test_live_head(
+    server: LanStorageServer, client: LanHttpStorageBackend, source: str, corrupt: bytes
+) -> None:
+    ref = client.put_file(source, "check")
+    server.paths(ref.object_id)[0].write_bytes(corrupt)
+    observed = client.head(ref.object_id)
+    assert observed and observed.size == len(corrupt)
+    assert observed.sha256 == hashlib.sha256(corrupt).hexdigest()
+    with pytest.raises(StorageIntegrityError):
+        verify(client, ref, read=False)
+
+
+def test_early_upload_rejection(
+    server: LanStorageServer, client: LanHttpStorageBackend, source: str
+) -> None:
+    Path(source).write_bytes(b"x" * (8 << 20))
+    oid = "b" * 32
+    bad = LanHttpStorageBackend(server.url, "wrong", base_backoff_s=0)
+    with pytest.raises(StorageAuthExpiredError):
+        bad.put_file(source, "large", object_id=oid)
+    server.max_object_bytes = 1024
+    with patch.object(client, "_request", wraps=client._request) as request:
+        with pytest.raises(OSError, match="413"):
+            client.put_file(source, "large", object_id=oid)
+        request.assert_called_once()
+
+
+def test_missing_download(client: LanHttpStorageBackend, source: str) -> None:
+    ref = client.put_file(source, "gone")
+    client.delete(ref)
+    with patch.object(client, "_request", wraps=client._request) as request:
+        with pytest.raises(FileNotFoundError):
+            client.get_file(ref, source)
+        request.assert_called_once()
+    assert Path(source).read_bytes() == b"payload"
+
+
+def test_http09(server: LanStorageServer) -> None:
+    with socket.create_connection(("127.0.0.1", server.port), timeout=3) as conn:
+        conn.sendall(b"GET /v1/info\r\n")
+        with http.HTTPResponse(conn) as response:
+            response.begin()
+            assert response.status == 400
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows exclusive bind")
+def test_exclusive_bind(server: LanStorageServer) -> None:
+    with socket.socket() as other:
+        other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        with pytest.raises(OSError):
+            other.bind(("127.0.0.1", server.port))
+
+
+def test_invalid_sweep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("CKPT", "PROGRESS_FILE", "STOP_FILE", "OUT", "RESULT_FILE"):
+        monkeypatch.setenv("JOB_" + name, str(tmp_path / name))
+    monkeypatch.delenv("JOB_RESUME_FROM", raising=False)
+    with pytest.raises(ValueError, match="item ID"):
+        run_batched_sweep([True], str)
+    with pytest.raises(ValueError, match="checkpoint_interval"):
+        run_batched_sweep([1], str, checkpoint_interval=True)
+    for bad in (float("nan"), object()):
+        with pytest.raises((ValueError, TypeError)):
+            run_batched_sweep([1, 2], Mock(return_value=bad), checkpoint_interval=2)
+        assert not (tmp_path / "PROGRESS_FILE").exists()
+        assert not (tmp_path / "CKPT").exists()
+    with pytest.raises(ValueError, match="duplicate sweep item ID: 1"):
+        run_batched_sweep([1, "1"], str)
+    resume = tmp_path / "resume"
+    monkeypatch.setenv("JOB_RESUME_FROM", str(resume))
+    resume.write_text('{"1": 2}')
+    with pytest.raises(ValueError, match="duplicate sweep item ID: 1"):
+        run_batched_sweep([1, "1"], str)
+    for invalid in ('{"x": NaN}', '{"x": 1, "x": 2}'):
+        resume.write_text(invalid)
+        with pytest.raises(ValueError):
+            run_batched_sweep([1], str)
+
+
+def test_restore_namespace_before_cleanup(server: LanStorageServer) -> None:
+    server.close()
+    part = server.root / "tmp" / "pending.part"
+    part.touch()
+    (server.root / "meta" / ".DS_Store").touch()
+    with pytest.raises(ValueError, match="namespace mismatch"):
+        LanStorageServer(server.root, TOKEN, namespace_id="0" * 32)
+    assert part.exists()
+    restarted = LanStorageServer(server.root, TOKEN)
+    try:
+        assert not part.exists() and not restarted._incomplete
+    finally:
+        restarted.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows open files block unlink")
+def test_deferred_delete(
+    server: LanStorageServer, client: LanHttpStorageBackend, source: str
+) -> None:
+    ref = client.put_file(source, "busy")
+    blob, _ = server.paths(ref.object_id)
+    opened = threading.Event()
+    release = threading.Event()
+
+    def pause(handler: _Handler, code: int, data: object = None) -> None:
+        if code == 200:
+            opened.set()
+            assert release.wait(5)
+        send(handler, code, data)
+
+    send = _Handler._send
+    with patch.object(_Handler, "_send", pause), ThreadPoolExecutor(1) as pool:
+        head = pool.submit(client.head, ref.object_id)
+        try:
+            assert opened.wait(5)
+            client.delete(ref)
+            assert blob in server._deferred
+        finally:
+            release.set()
+        assert head.result() == ref
+    server.close()
+    assert not blob.exists() and not server._deferred
