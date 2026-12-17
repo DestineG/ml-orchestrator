@@ -51,6 +51,8 @@ class LabHostConfig:
     allowed_gpu_ids: tuple[str, ...] | None = None
     memory_max_bytes: int | None = None
     free_vram_min_ratio: float = 0.85
+    default_runtime_port: int = 8080
+    runtime_port_range: tuple[int, int] = (18080, 18999)
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[a-zA-Z0-9_.-]+", self.name):
@@ -71,6 +73,19 @@ class LabHostConfig:
             raise ValueError("invalid VRAM ratio")
         if self.memory_max_bytes is not None and self.memory_max_bytes <= 0:
             raise ValueError("invalid MemoryMax")
+        if (
+            type(self.default_runtime_port) is not int
+            or not 1 <= self.default_runtime_port <= 65535
+        ):
+            raise ValueError("invalid default runtime port")
+        if (
+            not isinstance(self.runtime_port_range, tuple)
+            or len(self.runtime_port_range) != 2
+        ):
+            raise ValueError("invalid runtime port range")
+        lo, hi = self.runtime_port_range
+        if type(lo) is not int or type(hi) is not int or not 1024 <= lo <= hi <= 65535:
+            raise ValueError("invalid runtime port range")
 
 
 _LIMIT = 8
@@ -210,7 +225,36 @@ def recover_pending(path, slot):
     slot.pop("pending")
     save(path, slot)
 
-def bootstrap(path, slot, lock):
+def _has_cli_flag(cmd, flag):
+    return any(arg == flag or arg.startswith(flag + "=") for arg in cmd[1:])
+
+def runtime_port(path, slot, slots):
+    taken = {s.get("runtime_port") for p, s in slots.items() if p != path and s.get("runtime_port")}
+    lo, hi = q["port_range"]
+    size = hi - lo + 1
+    offset = int(path.stem[:8], 16) % size
+    previous = slot.get("runtime_port")
+
+    def candidates():
+        if type(previous) is int and lo <= previous <= hi:
+            yield previous
+        for i in range(size):
+            port = lo + (offset + i) % size
+            if port != previous:
+                yield port
+
+    for port in candidates():
+        if port in taken:
+            continue
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_socket:
+            try:
+                probe_socket.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        return port
+    raise RuntimeError("no free runtime port in configured range")
+
+def bootstrap(path, slot, slots, lock):
     if slot["unit_name"] or slot.get("pid"):
         return True
     cfg = q["config"]
@@ -235,6 +279,20 @@ def bootstrap(path, slot, lock):
     else:
         slot["isolation_mode"] = "SUBREAPER_PGID"
     cfg["env"]["ML_ORCH_ISOLATION_MODE"] = slot["isolation_mode"]
+    if not cfg["env"].get("ML_ORCH_PORT") and not _has_cli_flag(cfg["command"], "--port"):
+        chosen = runtime_port(path, slot, slots)
+        cfg["env"]["ML_ORCH_PORT"] = str(chosen)
+        slot["runtime_port"] = chosen
+    else:
+        slot["runtime_port"] = None
+    if not cfg["env"].get("ML_ORCH_STATE_DIR") and not _has_cli_flag(cfg["command"], "--state-dir"):
+        state_dir = root / "state" / path.stem
+        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(state_dir, 0o700)
+        cfg["env"]["ML_ORCH_STATE_DIR"] = str(state_dir)
+        slot["managed_state_dir"] = str(state_dir)
+    else:
+        slot["managed_state_dir"] = None
     config_path = path.with_suffix(".launch")
     config_path.unlink(missing_ok=True)
     with os.fdopen(os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
@@ -265,6 +323,7 @@ with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(path), delete=Fal
     os.fsync(out.fileno())
 os.replace(out.name, path)
 """
+    save(path, slot)  # The detached child reloads this record before adding its PID.
     subprocess.run(["setsid", "-f", "python3", "-c", detached + launcher, payload,
                     str(path), str(lock.fileno())], pass_fds=(lock.fileno(),),
                    env=dict(os.environ, ML_ORCH_SLOT=slot["lease_id"]),
@@ -333,6 +392,10 @@ def stop(path, slot):
                 pass
     path.with_suffix(".launch").unlink(missing_ok=True)
     path.unlink()
+    managed = slot.get("managed_state_dir")
+    if managed and Path(managed) == root / "state" / path.stem:
+        if Path(managed).resolve().is_relative_to((root / "state").resolve()):
+            shutil.rmtree(managed, ignore_errors=True)
     return True
 
 def main(lock):
@@ -369,7 +432,9 @@ def main(lock):
         if slot.get("pending") and op in ("bootstrap", "inspect", "release"):
             recover_pending(path, slot)
         if op == "bootstrap":
-            return bootstrap(path, slot, lock)
+            return bootstrap(path, slot, slots, lock)
+        if op == "exists":
+            return {"exists": True, "runtime_port": slot.get("runtime_port")}
         if op == "release":
             return stop(path, slot)
         if op == "inspect":
@@ -521,6 +586,7 @@ class LabSSHProvider:
             allowed=self.host.allowed_gpu_ids,
             ratio=self.host.free_vram_min_ratio,
             memory=self.host.memory_max_bytes,
+            port_range=list(self.host.runtime_port_range),
             allow_unsafe_setsid_fallback=self._allow_unsafe_setsid_fallback,
             expected_ns=expected_ns,
             **kwargs,
@@ -622,15 +688,24 @@ class LabSSHProvider:
             if len(tunnels) >= _LIMIT:
                 raise RuntimeError("429: lease tunnel limit reached")
             try:
-                exists, preferred = self._rpc_with_target("exists", lease=lease_id)
-                if not exists:
+                info, preferred = self._rpc_with_target("exists", lease=lease_id)
+                if not info:
                     raise ConnectionError("lease absent")
             except TargetUnavailableError as exc:
                 raise ConnectionError(str(exc)) from exc
+            target_port = remote_port
+            if isinstance(info, dict):
+                recorded = info.get("runtime_port")
+                if (
+                    remote_port == self.host.default_runtime_port
+                    and type(recorded) is int
+                    and 1 <= recorded <= 65535
+                ):
+                    target_port = recorded
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
-            forward = f"127.0.0.1:{port}:127.0.0.1:{remote_port}"
+            forward = f"127.0.0.1:{port}:127.0.0.1:{target_port}"
             with self._ssh(*preferred) as ssh:
                 try:
                     proc = self._spawn([*ssh, "-N", "-L", forward, "lab-target"])

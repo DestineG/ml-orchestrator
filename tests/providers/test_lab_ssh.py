@@ -4,6 +4,7 @@ import base64
 import builtins
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -114,7 +115,8 @@ class Remote:
         assert argv[6:] == ["lab-target"]
         proc = Mock()
         proc.port = int(argv[5].split(":")[1])
-        assert argv[5] == f"127.0.0.1:{proc.port}:127.0.0.1:8080"
+        proc.remote_port = int(argv[5].split(":")[3])
+        assert argv[5] == f"127.0.0.1:{proc.port}:127.0.0.1:{proc.remote_port}"
         proc.poll.return_value = None
         proc.failed = self.fail_direct and self.host.hostname in cfg
         self.tunnels.append(proc)
@@ -175,7 +177,9 @@ class Remote:
 
         modules = {
             "pathlib": SimpleNamespace(Path=remote_path),
-            "shutil": SimpleNamespace(which=lambda name: self.systemd),
+            "shutil": SimpleNamespace(
+                which=lambda name: self.systemd, rmtree=shutil.rmtree
+            ),
             "subprocess": SimpleNamespace(
                 run=self.command,
                 DEVNULL=subprocess.DEVNULL,
@@ -428,6 +432,8 @@ child.wait()
         child, mode = ready.read_text().split()
         slot = json.loads(path.read_text())
         assert slot["isolation_mode"] == mode == "SUBREAPER_PGID"
+        assert 18080 <= slot["runtime_port"] <= 18999
+        assert Path(slot["managed_state_dir"]) == lab.root / "state" / path.stem
         if sys.platform == "linux":
             assert os.getpgid(slot["pid"]) == slot["pid"]
             assert os.getpgid(int(child)) == int(child)
@@ -493,6 +499,7 @@ def test_systemd_required_by_default(lab: Remote) -> None:
     ):
         provider.bootstrap(key, NodeBootstrapConfig(("true",)))
     assert not list(lab.root.glob("*.launch"))
+    assert not (lab.root / "state").exists()
     assert not lab.commands
 
 
@@ -622,7 +629,10 @@ def test_host_aliases_share_machine_locks_and_reject_namespace_drift(
     slot["machine_id"] = orig_mid
     path.write_text(json.dumps(slot))
     # Conflicting namespace pin on a live provider fails closed
-    assert a.inspect("545server4:deadbeefcafe:" + "0" * 32).state is ProviderInstanceState.UNKNOWN
+    assert (
+        a.inspect("545server4:deadbeefcafe:" + "0" * 32).state
+        is ProviderInstanceState.UNKNOWN
+    )
     with pytest.raises(TargetUnavailableError):
         a.release("545server4:deadbeefcafe:" + "0" * 32)
     assert a.release(first.lease_id) and b.release(second.lease_id)
@@ -680,3 +690,180 @@ def test_pending_recovery(lab: Remote, states: str, operation: str) -> None:
 def test_invalid_paths(lab: Remote, field: str, value: str) -> None:
     with pytest.raises(ValueError):
         lab.provider(**{field: value})
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_concurrent_runtime_isolation(lab: Remote, alias: bool) -> None:
+    first = lab.provider()
+    providers = [first, lab.provider(name="alias") if alias else first]
+
+    def launch(i: int) -> str:
+        provider = providers[i]
+        key = provider.acquire(str(i), GPU).lease_id
+        provider.bootstrap(key, NodeBootstrapConfig(("true",)))
+        return key
+
+    with ThreadPoolExecutor(2) as pool:
+        keys = list(pool.map(launch, range(2)))
+    ports, dirs, gpus = set(), set(), set()
+    for provider, key in zip(providers, keys):
+        stem = key.rsplit(":", 1)[1]
+        env = json.loads((lab.root / f"{stem}.launch").read_text())["env"]
+        gpus.add(env["CUDA_VISIBLE_DEVICES"])
+        port = int(env["ML_ORCH_PORT"])
+        lo, hi = provider.host.runtime_port_range
+        assert lo <= port <= hi
+        ports.add(port)
+        directory = Path(env["ML_ORCH_STATE_DIR"])
+        assert directory == lab.root / "state" / stem and directory.is_dir()
+        if sys.platform == "linux":
+            assert directory.stat().st_mode & 0o777 == 0o700
+        (directory / "data").touch()
+        dirs.add(directory)
+        provider.connect(key, 8080)
+        assert lab.tunnels[-1].remote_port == port
+        provider.connect(key, 6006)
+        assert lab.tunnels[-1].remote_port == 6006
+        restarted = lab.provider()
+        restarted.connect(key, 8080)
+        assert lab.tunnels[-1].remote_port == port
+        restarted.disconnect(key)
+    assert gpus == {"0", "1"}
+    assert len(ports) == len(dirs) == 2
+    for provider, key in zip(providers, keys):
+        provider.release(key)
+    assert not any(directory.exists() for directory in dirs)
+
+
+def test_runtime_port_probe_and_exhaustion(lab: Remote) -> None:
+    cfg = NodeBootstrapConfig(("true",))
+    key = lab.provider().acquire("probe", CPU).lease_id
+    path = next(lab.root.glob("*.json"))
+    with socket.socket() as listener:
+        # Bind the first candidate in a block outside the default range.
+        offset = int(path.stem[:8], 16) % 16
+        for lo in range(19000, 20000, 16):
+            busy = lo + offset
+            try:
+                listener.bind(("127.0.0.1", busy))
+                break
+            except OSError:
+                continue
+        else:
+            pytest.fail("could not bind a candidate port")
+        with pytest.raises(TargetUnavailableError):
+            lab.provider(runtime_port_range=(busy, busy)).bootstrap(key, cfg)
+        assert not (lab.root / "state").exists()
+        provider = lab.provider(runtime_port_range=(lo, lo + 15))
+        provider.bootstrap(key, cfg)
+        chosen = json.loads(path.read_text())["runtime_port"]
+        assert lo <= chosen <= lo + 15 and chosen != busy
+        other = lab.provider(runtime_port_range=(chosen, chosen))
+        other_key = other.acquire("second", CPU).lease_id
+        with pytest.raises(TargetUnavailableError):
+            other.bootstrap(other_key, cfg)
+        provider.release(key)
+        other.bootstrap(other_key, cfg)
+        other.release(other_key)
+
+
+@pytest.mark.parametrize("style", ["env", "separate", "equals"])
+def test_explicit_runtime_settings(lab: Remote, style: str) -> None:
+    provider = lab.provider()
+    key = provider.acquire("explicit", CPU).lease_id
+    directory = lab.root / "state" / "user"
+    directory.mkdir(parents=True)
+    command: tuple[str, ...] = ("true",)
+    env = {}
+    if style == "env":
+        env = {"ML_ORCH_PORT": "9010", "ML_ORCH_STATE_DIR": str(directory)}
+    elif style == "separate":
+        command += ("--port", "9010", "--state-dir", str(directory))
+    else:
+        command += ("--port=9010", f"--state-dir={directory}")
+    provider.bootstrap(key, NodeBootstrapConfig(command, env))
+    path = next(lab.root.glob("*.json"))
+    cfg = json.loads(path.with_suffix(".launch").read_text())
+    assert cfg["command"] == list(command)
+    for name in ("ML_ORCH_PORT", "ML_ORCH_STATE_DIR"):
+        assert cfg["env"].get(name) == env.get(name)
+    slot = json.loads(path.read_text())
+    assert slot["runtime_port"] is None and slot["managed_state_dir"] is None
+    provider.connect(key, 8080)
+    assert lab.tunnels[-1].remote_port == 8080
+    provider.release(key)
+    assert directory.is_dir()
+
+
+@pytest.mark.parametrize("occupied", [False, True])
+def test_pending_retry_probes_saved_port(lab: Remote, occupied: bool) -> None:
+    provider = lab.provider(default_runtime_port=9090)
+    key = provider.acquire("pending", CPU).lease_id
+    cfg = NodeBootstrapConfig(("true",))
+    lab.launch_rc = 1
+    with pytest.raises(TargetUnavailableError):
+        provider.bootstrap(key, cfg)
+    path = next(lab.root.glob("*.json"))
+    previous = json.loads(path.read_text())["runtime_port"]
+    lab.states = "not-found\ninactive"
+    lab.launch_rc = 0
+    with socket.socket() as listener:
+        if occupied:
+            listener.bind(("127.0.0.1", previous))
+        provider.bootstrap(key, cfg)
+    chosen = json.loads(path.read_text())["runtime_port"]
+    assert (chosen != previous) == occupied
+    provider.connect(key, 9090)
+    assert lab.tunnels[-1].remote_port == chosen
+    provider.release(key)
+
+
+@pytest.mark.skipif(sys.platform == "linux", reason="covered by real setsid test")
+def test_detached_child_rewrites_saved_slot(lab: Remote) -> None:
+    lab.systemd = False
+    provider = lab.provider(unsafe=True)
+    key = provider.acquire("fallback", CPU).lease_id
+    provider.bootstrap(key, NodeBootstrapConfig(("true",)))
+    args = lab.commands[-1]
+    assert args[:4] == ["setsid", "-f", "python3", "-c"]
+    path = Path(args[6])
+    before = json.loads(path.read_text())
+    with (
+        patch.object(sys, "argv", ["-c", *args[5:]]),
+        patch("os.set_inheritable"),
+        patch("os.execvp"),
+        patch.dict(os.environ),
+    ):
+        exec(args[4], {})  # noqa: S102 - local detached launcher
+        assert before["runtime_port"] == int(os.environ["ML_ORCH_PORT"])
+        assert before["managed_state_dir"] == os.environ["ML_ORCH_STATE_DIR"]
+        assert before["isolation_mode"] == "SUBREAPER_PGID"
+    assert json.loads(path.read_text()) == dict(before, pid=os.getpid())
+    provider.release(key)
+
+
+@pytest.mark.parametrize("port", [True, 8080.0, "8080", 0, 65536, None])
+def test_invalid_default_runtime_port(lab: Remote, port: object) -> None:
+    with pytest.raises(ValueError):
+        lab.provider(default_runtime_port=port)
+
+
+@pytest.mark.parametrize(
+    "ports",
+    [
+        None,
+        [1024, 1025],
+        (),
+        (1024,),
+        (1024, 1025, 1026),
+        (1023, 1024),
+        (1025, 1024),
+        (1024, 65536),
+        (1024.0, 1025),
+        (1024, 1025.0),
+        (True, 1025),
+    ],
+)
+def test_invalid_runtime_port_range(lab: Remote, ports: object) -> None:
+    with pytest.raises(ValueError):
+        lab.provider(runtime_port_range=ports)
