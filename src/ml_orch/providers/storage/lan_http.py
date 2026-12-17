@@ -14,7 +14,6 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
-from dataclasses import replace
 from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import urlencode, urlsplit
@@ -450,6 +449,7 @@ def lan_node_bootstrap_config(
 
 
 def run_lan_node() -> None:
+    from ml_orch.node.input_cache import InputCache
     from ml_orch.node.runtime_service import RuntimeService
     from ml_orch.node.storage_proxy import StorageProxyCore
 
@@ -469,27 +469,22 @@ def run_lan_node() -> None:
         namespace_id=env.get("ML_ORCH_STORAGE_NAMESPACE_ID"),
     )
     state_dir = Path(env.get("ML_ORCH_STATE_DIR", ".node"))
-    attempt = env["ML_ORCH_ATTEMPT_ID"]
-    track = env["ML_ORCH_TRACK_ID"]
     prefixes = tuple(
         json.loads(env.get("ML_ORCH_STORAGE_READ_PREFIXES", '["inputs","tracks"]'))
     )
     policy = StorageProxyPolicy(
         "lan_http",
-        attempt,
+        "{attempt_id}",
         (str(state_dir.resolve() / ".idle"),),
-        f"tracks/{track}/attempts/{attempt}",
+        "tracks/{track_id}/attempts/{attempt_id}",
         prefixes,
     )
-
-    class LanService(RuntimeService):
-        def _bind(self) -> None:
-            super()._bind()
-            self.proxy = StorageProxyCore(
-                storage, replace(policy, local_path_allowlist=(str(self.work),))
-            )
-
-    service = LanService(state_dir, StorageProxyCore(storage, policy))
+    service = RuntimeService(
+        state_dir,
+        StorageProxyCore(storage, policy, input_cache=InputCache.from_env()),
+        lease_epoch=int(env.get("ML_ORCH_LEASE_EPOCH", "0")),
+        handoff_token=env.get("ML_ORCH_HANDOFF_TOKEN"),
+    )
     try:
         with service.http_server(
             "127.0.0.1", int(env.get("ML_ORCH_PORT", "8080"))

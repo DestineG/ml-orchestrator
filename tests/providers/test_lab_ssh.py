@@ -152,6 +152,8 @@ class Remote:
             output = self.states
         elif args[:3] == ["systemctl", "--user", "stop"]:
             rc = self.stop_rc
+            if "--no-block" in args and not rc:
+                self.states = "not-found\ninactive"
         elif args[0] == "setsid" and sys.platform == "linux":
             return subprocess.run(args, check=kwargs.pop("check"), **kwargs)
         else:
@@ -867,3 +869,49 @@ def test_invalid_default_runtime_port(lab: Remote, port: object) -> None:
 def test_invalid_runtime_port_range(lab: Remote, ports: object) -> None:
     with pytest.raises(ValueError):
         lab.provider(runtime_port_range=ports)
+
+
+def test_recycle_managed_slot(lab: Remote) -> None:
+    provider = lab.provider()
+    key = provider.acquire("warm", GPU).lease_id
+    cfg = NodeBootstrapConfig(("true",))
+    provider.bootstrap(key, cfg)
+    slot = next(lab.root.glob("*.json"))
+    old = json.loads(slot.read_text())
+    state = Path(old["managed_state_dir"])
+    (state / "stale").touch()
+    cache = Path(
+        json.loads(slot.with_suffix(".launch").read_text())["env"]["ML_ORCH_CACHE_DIR"]
+    )
+    (cache / "preserved").touch()
+    provider.connect(key, 8080)
+    cfg = replace(
+        cfg, env={"ML_ORCH_LEASE_EPOCH": "1", "ML_ORCH_HANDOFF_TOKEN": "test"}
+    )
+    provider.recycle(key, cfg)
+    provider.recycle(key, cfg)
+    assert lab.tunnels[-1].terminate.called
+    current = json.loads(slot.read_text())
+    for name in ("unit_name", "runtime_port", "managed_state_dir", "gpu_ids"):
+        assert current[name] == old[name]
+    assert (cache / "preserved").exists() and not (state / "stale").exists()
+    assert sum(cmd[0] == "systemd-run" for cmd in lab.commands) == 2
+    lab.apps = "GPU-a"
+    with (
+        patch("time.monotonic", side_effect=[0, 0, 0, 0, 0, 6]),
+        pytest.raises(HardwareIncompatibleError),
+    ):
+        provider.recycle(key, NodeBootstrapConfig(("true",)))
+    assert provider.release(key)
+
+
+def test_recycle_rejects_unmanaged(lab: Remote) -> None:
+    from ml_orch.contracts.errors import UnsupportedCapabilityError
+
+    provider = lab.provider()
+    key = provider.acquire("unmanaged", CPU).lease_id
+    cfg = NodeBootstrapConfig(("true", "--port=1234"))
+    provider.bootstrap(key, cfg)
+    with pytest.raises(UnsupportedCapabilityError):
+        provider.recycle(key, cfg)
+    assert provider.release(key)

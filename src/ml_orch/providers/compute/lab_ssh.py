@@ -97,6 +97,8 @@ _CAPS = ComputeCapabilities(
     max_session_s=None,
     billing_unit=BillingUnit.NONE,
     supports_self_release=False,
+    supports_recycle=True,
+    supports_input_cache=True,
     supports_native_deadline=False,
     supports_port_forward=True,
     max_concurrent_tunnels_per_lease=_LIMIT,
@@ -130,16 +132,18 @@ root.mkdir(mode=0o700, parents=True, exist_ok=True)
 os.chmod(root, 0o700)
 ns = hashlib.sha256((machine_id + "\0" + str(root)).encode()).hexdigest()[:12]
 
-def probe(ids=()):
+def probe(ids=(), deadline=None):
+    def remaining():
+        return 10 if deadline is None else max(.01, deadline - time.monotonic())
     cmd = ["nvidia-smi", "--query-gpu=index,uuid,name,memory.free,memory.total",
            "--format=csv,noheader,nounits"]
     if ids:
         cmd.append("--id=" + ",".join(ids))
     try:
-        rows = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=True)
+        rows = subprocess.run(cmd, capture_output=True, text=True, timeout=remaining(), check=True)
         apps = subprocess.run(["nvidia-smi", "--query-compute-apps=gpu_uuid",
                                "--format=csv,noheader"], capture_output=True,
-                              text=True, timeout=10, check=True)
+                              text=True, timeout=remaining(), check=True)
         busy = {line.strip() for line in apps.stdout.splitlines()}
         devices = {}
         for index, gpu_uuid, model, free, total in csv.reader(rows.stdout.splitlines(), skipinitialspace=True):
@@ -259,6 +263,12 @@ def bootstrap(path, slot, slots, lock):
     if slot["unit_name"] or slot.get("pid"):
         return True
     cfg = q["config"]
+    cache = root / "cache" / "inputs"
+    if cache.resolve() != cache:
+        raise ValueError("unsafe cache")
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(cache, 0o700)
+    cfg["env"]["ML_ORCH_CACHE_DIR"] = str(cache)
     cfg["env"].pop("ML_ORCH_SLOT", None)
     ids = ",".join(slot["gpu_ids"])
     cfg["env"].update(CUDA_VISIBLE_DEVICES=ids, ML_ORCH_GPU_IDS=ids)
@@ -281,7 +291,7 @@ def bootstrap(path, slot, slots, lock):
         slot["isolation_mode"] = "SUBREAPER_PGID"
     cfg["env"]["ML_ORCH_ISOLATION_MODE"] = slot["isolation_mode"]
     if not cfg["env"].get("ML_ORCH_PORT") and not _has_cli_flag(cfg["command"], "--port"):
-        chosen = runtime_port(path, slot, slots)
+        chosen = slot["runtime_port"] if q["op"] == "recycle" else runtime_port(path, slot, slots)
         cfg["env"]["ML_ORCH_PORT"] = str(chosen)
         slot["runtime_port"] = chosen
     else:
@@ -332,11 +342,41 @@ os.replace(out.name, path)
                    stderr=subprocess.DEVNULL, check=True, timeout=cfg["startup_timeout_s"])
     return True
 
-def stop(path, slot):
+def stop_unit(unit):
+    result = subprocess.run(["systemctl", "--user", "show", unit, "-p", "ControlGroup", "--value"],
+                            capture_output=True, timeout=5)
+    group = result.stdout.decode().strip()
+    if result.returncode:
+        states = subprocess.run(["systemctl", "--user", "show", unit, "-p",
+            "LoadState,ActiveState", "--value"], capture_output=True, text=True, timeout=5)
+        if "not-found" in states.stdout.splitlines():
+            return
+        raise RuntimeError("cannot verify cgroup")
+    if group and (not group.startswith("/") or Path(group).name != unit or ".." in Path(group).parts):
+        raise ValueError("invalid cgroup")
+    events = Path("/sys/fs/cgroup") / group.lstrip("/") / "cgroup.events"
+    subprocess.run(["systemctl", "--user", "stop", unit, "--no-block"], capture_output=True, timeout=5)
+    for delay in (5, 1):
+        until = time.monotonic() + delay
+        while time.monotonic() < until:
+            states = subprocess.run(["systemctl", "--user", "show", unit, "-p",
+                "LoadState,ActiveState", "--value"], capture_output=True, text=True, timeout=5)
+            if {"inactive","failed","not-found"}.intersection(states.stdout.splitlines()):
+                if not group or not events.exists() or "populated 0" in events.read_text().splitlines():
+                    return
+            time.sleep(.1)
+        if delay == 5:
+            subprocess.run(["systemctl","--user","kill","-s","SIGKILL",unit],capture_output=True, timeout=5)
+    raise RuntimeError("unit still active")
+
+def stop(path, slot, recycling=False):
     unit = slot["unit_name"]
     if unit:
         if unit != "ml-orch-" + path.stem + ".service":
             raise ValueError("invalid unit")
+        if recycling:
+            stop_unit(unit)
+            return
         result = subprocess.run(["systemctl", "--user", "stop", unit],
                                 capture_output=True, timeout=100)
         if result.returncode:
@@ -383,7 +423,7 @@ def stop(path, slot):
                 continue
             try:
                 pgid = os.getpgid(pid)
-                if pgid != my_pgrp:
+                if not recycling and pgid != my_pgrp:
                     os.killpg(pgid, signal.SIGKILL)
             except gone:
                 pass
@@ -391,6 +431,21 @@ def stop(path, slot):
                 os.kill(pid, signal.SIGKILL)
             except gone:
                 pass
+        if recycling:
+            until = time.monotonic() + 5
+            for pid in kill_order:
+                proc = Path("/proc") / str(pid) / "stat"
+                while proc.exists():
+                    try:
+                        if proc.read_text().rsplit(")",1)[1].split()[0] == "Z":
+                            break
+                    except FileNotFoundError:
+                        break
+                    if time.monotonic() >= until:
+                        raise RuntimeError("slot descendants remain")
+                    time.sleep(.05)
+    if recycling:
+        return
     path.with_suffix(".launch").unlink(missing_ok=True)
     path.unlink()
     managed = slot.get("managed_state_dir")
@@ -398,6 +453,41 @@ def stop(path, slot):
         if Path(managed).resolve().is_relative_to((root / "state").resolve()):
             shutil.rmtree(managed, ignore_errors=True)
     return True
+
+def recycle(path, slot, slots, lock):
+    cfg = q["config"]
+    env = cfg["env"]
+    state = root / "state" / path.stem
+    if (not slot.get("runtime_port") or slot.get("managed_state_dir") != str(state)
+        or state.resolve() != state or not state.resolve().is_relative_to(root / "state")
+        or env.get("ML_ORCH_PORT") or env.get("ML_ORCH_STATE_DIR")
+        or any(_has_cli_flag(cfg["command"], flag) for flag in ("--port","--state-dir"))):
+        return {"unsupported":"recycle requires a managed port and state directory"}
+    token = env.get("ML_ORCH_HANDOFF_TOKEN")
+    epoch = int(env.get("ML_ORCH_LEASE_EPOCH", "0"))
+    if token and slot.get("handoff_token") == token and (slot["unit_name"] or slot.get("pid")):
+        return True
+    if token and epoch <= slot.get("epoch", -1) and token != slot.get("handoff_token"):
+        raise ValueError("stale handoff")
+    stop(path, slot, recycling=True)
+    slot["unit_name"] = None
+    slot.pop("pid", None)
+    save(path, slot)
+    ids = slot["gpu_ids"]
+    until = time.monotonic() + 5
+    while ids:
+        devices = probe(ids, until)
+        if all(i in devices and not devices[i][3] and devices[i][1] >= devices[i][2]*q["ratio"] for i in ids):
+            break
+        if time.monotonic() >= until:
+            return {"hardware":"assigned GPU missing, busy or low on free VRAM"}
+        time.sleep(.2)
+    if state.exists():
+        if state.resolve() != state:
+            raise ValueError("unsafe state directory")
+        shutil.rmtree(state)
+    slot.update(handoff_token=token, epoch=epoch)
+    return bootstrap(path, slot, slots, lock)
 
 def main(lock):
     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -430,8 +520,10 @@ def main(lock):
     for path, slot in slots.items():
         if slot["lease_id"] != lease_q:
             continue
-        if slot.get("pending") and op in ("bootstrap", "inspect", "release"):
+        if slot.get("pending") and op in ("bootstrap", "inspect", "release", "recycle"):
             recover_pending(path, slot)
+        if op == "recycle":
+            return recycle(path, slot, slots, lock)
         if op == "bootstrap":
             return bootstrap(path, slot, slots, lock)
         if op == "exists":
@@ -612,6 +704,8 @@ class LabSSHProvider:
                 value = json.loads(result.stdout)
             except ValueError as exc:
                 raise error("invalid SSH response") from exc
+            if isinstance(value, dict) and "unsupported" in value:
+                raise UnsupportedCapabilityError(value["unsupported"])
             if isinstance(value, dict) and "hardware" in value:
                 raise HardwareIncompatibleError(value["hardware"])
             if isinstance(value, dict) and "mismatch" in value:
@@ -662,7 +756,15 @@ class LabSSHProvider:
         )
 
     def recycle(self, lease_id: str, config: NodeBootstrapConfig) -> None:
-        raise UnsupportedCapabilityError("recycle implemented in M3.2")
+        with self._lock:
+            self.disconnect(lease_id)
+            if not self._rpc(
+                "recycle",
+                lease=lease_id,
+                config=config.to_dict(),
+                timeout=config.startup_timeout_s + 40,
+            ):
+                raise TargetUnavailableError("lease absent")
 
     def bootstrap(self, lease_id: str, config: NodeBootstrapConfig) -> None:
         if not self._rpc(

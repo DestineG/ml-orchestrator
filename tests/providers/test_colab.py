@@ -682,12 +682,19 @@ def test_self_release_rejects_non_rfc1918_and_bootstrap_uses_posix_paths(
 ) -> None:
     from ml_orch.contracts.storage import StorageProxyPolicy
 
-    for bad in ("0.0.0.0:8011", "192.0.2.1:8011", "240.0.0.1:8011", "169.254.169.254:80"):
+    for bad in (
+        "0.0.0.0:8011",
+        "192.0.2.1:8011",
+        "240.0.0.1:8011",
+        "169.254.169.254:80",
+    ):
         env_file = tmp_path / "environ"
         env_file.write_bytes(f"TBE_RUNTIME_ADDR={bad}\0".encode())
         assert not colab_self_release(env_file)
 
-    policy = StorageProxyPolicy("gdrive", "{attempt_id}", ("/content/work",), "tracks/x")
+    policy = StorageProxyPolicy(
+        "gdrive", "{attempt_id}", ("/content/work",), "tracks/x"
+    )
     cfg = colab_node_bootstrap_config(
         root_folder_id="folder",
         policy=policy,
@@ -705,3 +712,129 @@ def test_self_release_rejects_non_rfc1918_and_bootstrap_uses_posix_paths(
                 credentials_json="{}",
                 port=bad_port,
             )
+
+
+def test_recycle_script_and_single_use_credentials(tmp_path: Path) -> None:
+    cli = FakeCLI(tmp_path)
+    cli.sessions = f"[demo] {ENDPOINT} | Hardware: CPU"
+    cli.provider.connect("demo", 8080)
+    cli.provider.recycle("demo", NodeBootstrapConfig(("true",)))
+    assert cli.tunnels[0].code is not None
+    assert cli.calls[-1][1:5] == ["ssh", "-s", "demo", "--force"]
+    assert all(call[1] != "stop" for call in cli.calls)
+    compile(cli.stdin, "recycle", "exec")
+    assert "ML_ORCH_LEASE_TAG" in cli.stdin and "ML_ORCH_IDLE_GUARD" in cli.stdin
+    assert "begin_rotation" in cli.stdin and "/unassign" not in cli.stdin
+    with pytest.raises(UnsupportedCapabilityError):
+        cli.provider.recycle(
+            "demo",
+            NodeBootstrapConfig(("true",), {"ML_ORCH_DRIVE_FILE": "credentials"}),
+        )
+
+
+def test_deferred_node(tmp_path: Path) -> None:
+    from ml_orch.contracts.storage import StorageProxyPolicy
+
+    policy = StorageProxyPolicy(
+        "gdrive",
+        "{attempt_id}",
+        (str(tmp_path),),
+        "tracks/{track_id}/attempts/{attempt_id}",
+        ("inputs", "tracks/{track_id}"),
+    )
+    cfg = colab_node_bootstrap_config(
+        root_folder_id="folder",
+        policy=policy,
+        state_dir=tmp_path,
+        credentials_json=json.dumps(
+            {"client_id": "id", "client_secret": "secret", "refresh_token": "token"}
+        ),
+    )
+    with (
+        patch.dict(
+            os.environ,
+            {**cfg.env, "ML_ORCH_LEASE_EPOCH": "2", "ML_ORCH_HANDOFF_TOKEN": "new"},
+        ),
+        patch("ml_orch.node.runtime_service.RuntimeService") as service,
+    ):
+        for key in (
+            "ML_ORCH_ATTEMPT_ID",
+            "ML_ORCH_TRACK_ID",
+            "ML_ORCH_IDLE_WATCHDOG_TIMEOUT_S",
+        ):
+            os.environ.pop(key, None)
+        run_colab_node()
+        assert service.call_args.kwargs["expected_attempt_id"] is None
+        assert service.call_args.kwargs["lease_epoch"] == 2
+        assert (
+            service.call_args.args[1].input_cache.root == tmp_path / "cache" / "inputs"
+        )
+
+
+def test_remote_rotation_preserves_guard_and_cache(tmp_path: Path) -> None:
+    import sys
+    from unittest.mock import Mock
+
+    from ml_orch.node.idle_guard import IdleGuard
+    from ml_orch.providers.compute.colab import _RECYCLE
+
+    root = tmp_path / "state"
+    guard = IdleGuard(root / "guard", "demo")
+    deadline = guard.arm(0, 60)
+    cache = root / "cache"
+    cache.mkdir()
+    old = root / ("a" * 32)
+    old.mkdir()
+    (root / "runtime_wal.json").touch()
+    proc = tmp_path / "proc"
+    tag = b"ML_ORCH_LEASE_TAG=demo"
+    for pid, parent, env in [
+        (1, 0, tag),
+        (2, 1, tag),
+        (3, 2, tag),
+        (4, 1, tag),
+        (5, 4, b""),
+        (6, 4, tag + b"\0ML_ORCH_IDLE_GUARD=demo"),
+        (7, 1, b"ML_ORCH_LEASE_TAG=foreign"),
+    ]:
+        folder = proc / str(pid)
+        folder.mkdir(parents=True)
+        (folder / "stat").write_text(f"{pid} (test) S {parent}")
+        (folder / "environ").write_bytes(env)
+    fake = Mock()
+    fake.getpid.return_value = 3
+    fake.getppid.return_value = 2
+
+    def terminate(pid: int, sig: int) -> None:
+        (proc / str(pid) / "stat").unlink()
+
+    fake.kill.side_effect = terminate
+    script = (
+        _RECYCLE.replace('Path("/proc")', "proc")
+        .replace('Path("/tmp/ml-orch-node.log")', 'root/"log"')
+        .replace('Path("/dev/nvidia0")', '(root/"gpu")')
+    )
+    namespace: dict[str, object] = {
+        "env": {
+            "ML_ORCH_STATE_DIR": str(root),
+            "ML_ORCH_LEASE_TAG": "demo",
+            "ML_ORCH_LEASE_EPOCH": "1",
+        },
+        "proc": proc,
+        "os": fake,
+        "sys": sys,
+    }
+    with patch.dict(
+        sys.modules,
+        {"fcntl": Mock(LOCK_EX=2, LOCK_NB=4), "signal": Mock(SIGTERM=15, SIGKILL=9)},
+    ):
+        if sys.platform == "win32":
+            # Windows prohibits unlink while the mocked POSIX lock handles are open.
+            script = script.replace("locks.append(lock)", "lock.close()")
+        exec(script, namespace)  # noqa: S102 - exercise local provider source with fake /proc
+
+    assert {call.args[0] for call in fake.kill.call_args_list} == {4, 5}
+    assert (
+        not old.exists() and not (root / "runtime_wal.json").exists() and cache.exists()
+    )
+    assert guard.arm(1, 1000) == deadline

@@ -17,6 +17,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
+from dataclasses import replace
 from pathlib import Path, PureWindowsPath
 from typing import Any, TypeVar
 from urllib.parse import unquote
@@ -32,7 +33,7 @@ from ml_orch.contracts.errors import (
     StorageIntegrityError,
     UnsupportedCapabilityError,
 )
-from ml_orch.contracts.runtime_api import MAX_HTTP_PAYLOAD_BYTES
+from ml_orch.contracts.runtime_api import MAX_HTTP_PAYLOAD_BYTES, StartJobBody
 from ml_orch.contracts.storage import (
     CommitManifestRequest,
     CommitManifestResponse,
@@ -46,6 +47,8 @@ from ml_orch.contracts.storage import (
     UploadResponse,
 )
 from ml_orch.contracts.workload import FileMutationFence, validate_checkpoint_path
+
+from .input_cache import InputCache
 
 T = TypeVar("T")
 
@@ -180,6 +183,23 @@ def _hash(path: Path) -> str:
     return digest.hexdigest()
 
 
+def bind_policy(
+    policy: StorageProxyPolicy, track: str, attempt: str
+) -> StorageProxyPolicy:
+    if policy.active_attempt_id not in ("{attempt_id}", attempt):
+        raise ValueError("storage policy does not match controller attempt")
+
+    def expand(value: str) -> str:
+        return value.replace("{track_id}", track).replace("{attempt_id}", attempt)
+
+    return replace(
+        policy,
+        active_attempt_id=attempt,
+        remote_write_prefix=expand(policy.remote_write_prefix),
+        remote_read_prefixes=tuple(map(expand, policy.remote_read_prefixes)),
+    )
+
+
 class StorageProxyCore:
     def __init__(
         self,
@@ -188,9 +208,12 @@ class StorageProxyCore:
         scratch: Path | None = None,
         on_fatal_storage_error: Callable[[MlOrchError], None] | None = None,
         failure_tolerance_s: float = 60,
+        input_cache: InputCache | None = None,
     ):
+        self.input_cache = input_cache
         self.backend = backend
         self.policy = policy
+        self.template = policy if policy.active_attempt_id == "{attempt_id}" else None
         self.scratch = scratch
         if scratch:
             scratch.mkdir(parents=True, exist_ok=True)
@@ -199,6 +222,20 @@ class StorageProxyCore:
         self.failure_tolerance_s = failure_tolerance_s
         self._failure_since: float | None = None
         self._failure_lock = threading.Lock()
+
+    def bind_attempt(self, body: StartJobBody, work: Path) -> None:
+        if self.template:
+            self.policy = replace(
+                bind_policy(self.template, body.track_id, body.fence.attempt_id),
+                local_path_allowlist=(str(work),),
+            )
+            self.roots = (work.resolve(),)
+        if self.input_cache:
+            self.input_cache.pinned_digests = {
+                ref.sha256
+                for ref in (body.code_ref, *body.dataset_refs, body.initial_weights_ref)
+                if ref
+            }
 
     def _call(self, fn: Callable[[], T]) -> T:
         try:
@@ -337,14 +374,30 @@ class StorageProxyCore:
         ):
             raise PathSecurityError("read denied")
         actual = self.backend.head(ref.object_id)
-        if actual is None or actual.uri != ref.uri:
+        if (
+            actual is None
+            or actual.uri != ref.uri
+            or actual.backend != ref.backend
+            or actual.object_id != ref.object_id
+        ):
             raise PathSecurityError("unverified object identity")
+
+        if replace(actual, version=ref.version) != ref:
+            raise StorageIntegrityError("object metadata mismatch")
 
         def stage(folder: Path) -> Path:
             tmp = folder / "data"
-            self.backend.get_file(ref, str(tmp))
-            if _hash(tmp) != ref.sha256 or tmp.stat().st_size != ref.size:
-                raise StorageIntegrityError()
+            if self.input_cache and not any(
+                part in ref.uri
+                for part in ("/checkpoints/", "/manifests/", "/manifest.")
+            ):
+                self.input_cache.materialize(
+                    ref, tmp, lambda path: self.backend.get_file(ref, str(path))
+                )
+            else:
+                self.backend.get_file(ref, str(tmp))
+                if _hash(tmp) != ref.sha256 or tmp.stat().st_size != ref.size:
+                    raise StorageIntegrityError()
             if ref.packaging == ObjectPackaging.TAR:
                 tree = Path(folder) / "tree"
                 tree.mkdir()

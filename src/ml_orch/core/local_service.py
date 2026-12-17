@@ -611,6 +611,19 @@ class LocalControlService(ControlService):
         ):
             raise HardwareIncompatibleError()
 
+    @staticmethod
+    def _idle_env(l: LeaseRecord, target: ExecutionTarget) -> dict[str, str]:
+        ttl = (
+            min(l.idle_ttl_s, target.idle_ttl_s) if l.reuse_enabled or l.handoff else 0
+        )
+        return {
+            "ML_ORCH_IDLE_TTL_S": str(ttl),
+            "ML_ORCH_IDLE_WATCHDOG_TIMEOUT_S": str(
+                ttl + target.idle_watchdog_margin_s if ttl else 0
+            ),
+            "ML_ORCH_HANDOFF_TOKEN": l.handoff.token if l.handoff else "",
+        }
+
     def _launch(self, key: str) -> TrackState:
         t, a, l = self.store.current(key)
         target = self.resolve(t.target_id)
@@ -687,6 +700,7 @@ class LocalControlService(ControlService):
                 assert l.descriptor
                 config = target.bootstrap_config or self.bootstrap_config
                 env = dict(config.env)
+                env.update(self._idle_env(l, target))
                 env.update(
                     ML_ORCH_LEASE_ID=fence.lease_id,
                     ML_ORCH_LEASE_EPOCH=str(l.lease_epoch),
@@ -1059,6 +1073,15 @@ class LocalControlService(ControlService):
         if (
             health.lease_epoch != l.lease_epoch
             or health.bound_fence is not None
+            or (
+                l.handoff
+                and health.handoff_token is not None
+                and health.handoff_token != l.handoff.token
+            )
+            or (
+                target.provider.capabilities().supports_idle_watchdog
+                and not health.idle_guard_ready
+            )
             or any(not gpu.healthy for gpu in health.gpu_info)
         ):
             raise GenerationConflictError()

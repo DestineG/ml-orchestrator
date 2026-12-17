@@ -85,7 +85,9 @@ from ml_orch.contracts.workload import (
     validate_checkpoint_path,
 )
 
+from .idle_guard import IdleGuard
 from .job_supervisor import acquire_lock, atomic_write, read_state
+from .storage_proxy import StorageProxyCore, bind_policy
 
 TERMINAL = {State.SUCCEEDED, State.FAILED, State.STOPPED}
 
@@ -265,6 +267,9 @@ class RuntimeService:
         gpu_probe: Callable[[], tuple[GPUInfo, ...]] | None = None,
         isolation_mode: IsolationMode | None = None,
         on_terminal: Callable[[State], None] | None = None,
+        idle_guard: IdleGuard | None = None,
+        idle_watchdog_timeout_s: float | None = None,
+        handoff_token: str | None = None,
         max_disk_log_bytes: int = 16 * 1048576,
     ):
         if max_disk_log_bytes <= 0:
@@ -275,6 +280,13 @@ class RuntimeService:
         self.lock_path = self.root / "job.lock"
         self.proxy = storage_proxy
         self.lease_epoch = lease_epoch
+        self.idle_guard = idle_guard
+        self.idle_watchdog_timeout_s = (
+            idle_watchdog_timeout_s
+            if idle_watchdog_timeout_s is not None
+            else float(os.getenv("ML_ORCH_IDLE_WATCHDOG_TIMEOUT_S", "0"))
+        )
+        self.handoff_token = handoff_token or os.getenv("ML_ORCH_HANDOFF_TOKEN") or None
         self.lease_id = expected_lease_id or lease_id or os.getenv("ML_ORCH_LEASE_ID")
         self.track_id = expected_track_id or os.getenv("ML_ORCH_TRACK_ID")
         self.attempt_id = expected_attempt_id or os.getenv("ML_ORCH_ATTEMPT_ID")
@@ -377,6 +389,8 @@ class RuntimeService:
         self.log_path = self.work / "workload.log"
         self.logs = RingLogBuffer(self.capacity, self.wal["stream"])
         self.prefix = self.wal["prefix"]
+        if isinstance(self.proxy, StorageProxyCore):
+            self.proxy.bind_attempt(self.body, self.work)
         self.last_heartbeat = time.monotonic()
 
     @property
@@ -422,6 +436,9 @@ class RuntimeService:
 
     def healthz(self) -> HealthzResponse:
         shm = Path("/dev/shm")
+        ready, remaining = (
+            self.idle_guard.status() if self.idle_guard else (False, None)
+        )
         return HealthzResponse(
             self.gpu_probe(),
             self.isolation,
@@ -435,6 +452,9 @@ class RuntimeService:
             PROTOCOL_VERSION,
             self.lease_epoch,
             self.body.fence if self.wal else None,
+            self.handoff_token,
+            ready,
+            remaining,
         )
 
     def _current(self, fence: GenerationFence) -> None:
@@ -513,6 +533,10 @@ class RuntimeService:
                 raise ValueError("invalid attempt path")
             if len(f.to_json()) + len(str(body.policy.policy_rev)) > 1250:
                 raise ValueError("fence too large for state")
+            if isinstance(self.proxy, StorageProxyCore) and self.proxy.template:
+                prefix = bind_policy(
+                    self.proxy.template, body.track_id, f.attempt_id
+                ).remote_write_prefix
             with acquire_lock(self.lock_path):
                 initial = dict(
                     body=body.to_dict(),
@@ -532,6 +556,12 @@ class RuntimeService:
                     seq=0,
                     **self._deadlines(body.policy, now, expiry),
                 )
+                if self.idle_guard:
+                    self.idle_guard.claim(
+                        self.lease_epoch,
+                        f,
+                        backstop_s=body.policy.hard_deadline_s + 300.0,
+                    )
                 atomic_write(self.wal_path, canonical_json(initial))
                 self.wal = initial
                 self._proc = None
@@ -569,11 +599,19 @@ class RuntimeService:
             if len(b.fence.to_json()) + len(str(b.policy.policy_rev)) > 1250:
                 raise ValueError("revision too large for state")
             self._save(
+                allow_warm_reuse=b.policy.allow_warm_reuse,
                 receipts=records,
                 **self._deadlines(
                     b.policy, self.wal["attempt_start_mono_s"], self.wal["expiry"]
                 ),
             )
+            if self.idle_guard:
+                self.idle_guard.update_backstop(
+                    self.lease_epoch,
+                    backstop_s=self.wal["hard_deadline_mono_s"]
+                    - time.monotonic()
+                    + 300.0,
+                )
             return response
 
     def _drain(self, reason: str, timeout: float, **changes: Any) -> None:
@@ -1006,6 +1044,15 @@ class RuntimeService:
                 return
             state = State(kind.value.removeprefix("TERMINAL_"))
             pending = self.release and self.on_terminal is not None
+            if self.idle_guard:
+                releasing = self.idle_guard.terminal(
+                    self.lease_epoch,
+                    retain=self.wal.get(
+                        "allow_warm_reuse", self.body.policy.allow_warm_reuse
+                    ),
+                    idle_timeout_s=self.idle_watchdog_timeout_s,
+                )
+                pending = pending and releasing
             self._save(
                 **changes,
                 release_pending=pending,
@@ -1367,7 +1414,7 @@ def main() -> None:
     from ml_orch.contracts.storage import StorageProxyPolicy
     from ml_orch.providers.storage.local_dir import LocalDirBackend
 
-    from .storage_proxy import StorageProxyCore, UnixSocketStorageProxyClient
+    from .storage_proxy import UnixSocketStorageProxyClient
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default=os.getenv("ML_ORCH_HOST", "127.0.0.1"))
@@ -1392,29 +1439,21 @@ def main() -> None:
             prepare_timeout_s=args.prepare_timeout,
         )
     else:
+        from .input_cache import InputCache
+
         backend = LocalDirBackend(args.storage_root)
+        cache = InputCache.from_env()
 
-        class LocalService(RuntimeService):
-            def _bind(self) -> None:
-                super()._bind()
-                self.proxy = StorageProxyCore(
-                    backend,
-                    StorageProxyPolicy(
-                        "local_dir",
-                        self.body.fence.attempt_id,
-                        (str(self.work),),
-                        self.prefix,
-                        ("inputs", "tracks"),
-                    ),
-                )
-
-        # Before the first attempt there is no active write prefix.
         initial = StorageProxyPolicy(
-            "local_dir", "idle", (str(args.state_dir.resolve()),), "idle"
+            "local_dir",
+            "{attempt_id}",
+            (str(args.state_dir.resolve() / ".idle"),),
+            "tracks/{track_id}/attempts/{attempt_id}",
+            ("inputs", "tracks"),
         )
-        service = LocalService(
+        service = RuntimeService(
             args.state_dir,
-            StorageProxyCore(backend, initial),
+            StorageProxyCore(backend, initial, input_cache=cache),
             lease_epoch=int(os.getenv("ML_ORCH_LEASE_EPOCH", "0")),
             prepare_timeout_s=args.prepare_timeout,
         )

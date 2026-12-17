@@ -695,7 +695,9 @@ def test_close_aborts_stalled_put_for_clean_restart(server: LanStorageServer) ->
         ).encode()
         sock.sendall(req)
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and not list((server.root / "tmp").glob("*.part")):
+        while time.monotonic() < deadline and not list(
+            (server.root / "tmp").glob("*.part")
+        ):
             time.sleep(0.02)
         server.close()
     finally:
@@ -735,3 +737,64 @@ def test_failed_upload_closes_tempdir_source_handle(tmp_path: Path) -> None:
     finally:
         srv.close()
         t.join(timeout=2)
+
+
+def test_deferred_attempt_binding(server: LanStorageServer, tmp_path: Path) -> None:
+    from ml_orch.contracts.runtime_api import (
+        GenerationFence,
+        StartJobBody,
+        StartJobRequest,
+    )
+
+    cfg = lan_node_bootstrap_config(
+        base_url=server.url,
+        token=TOKEN,
+        state_dir=tmp_path / "node",
+        read_prefixes=("inputs", "tracks/{track_id}"),
+    )
+    env = {
+        **cfg.env,
+        "ML_ORCH_LEASE_EPOCH": "2",
+        "ML_ORCH_HANDOFF_TOKEN": "next",
+        "ML_ORCH_CACHE_DIR": str(tmp_path / "cache"),
+    }
+    with (
+        patch.dict(os.environ, env, clear=True),
+        patch.object(RuntimeService, "http_server", autospec=True) as serve,
+        patch.object(RuntimeService, "_start_runner"),
+    ):
+        with patch.object(RuntimeService, "close", autospec=True) as close:
+            run_lan_node()
+            service: RuntimeService = serve.call_args.args[0]
+            close.assert_called_once()
+        try:
+            health = service.healthz()
+            assert (
+                health.bound_fence is None
+                and health.handoff_token == "next"
+                and health.lease_epoch == 2
+            )
+            code = ObjectRef("lan_http", "code", "inputs/code", None, 1, "a" * 64)
+            spec = ExperimentSpec(
+                code.sha256, "v", "s", {}, 1, "0" * 64, "fp32", None, ("run",)
+            )
+            service.start_job(
+                StartJobRequest(
+                    "start",
+                    StartJobBody(
+                        GenerationFence("lease", "attempt", 1),
+                        "track",
+                        spec,
+                        ExperimentPolicy(2, 15, 20),
+                        code,
+                        lease_epoch=2,
+                    ),
+                )
+            )
+            proxy = service.proxy
+            assert isinstance(proxy, StorageProxyCore)
+            assert proxy.policy.remote_write_prefix == "tracks/track/attempts/attempt"
+            assert proxy.policy.remote_read_prefixes == ("inputs", "tracks/track")
+            assert proxy.input_cache and code.sha256 in proxy.input_cache.pinned_digests
+        finally:
+            service.close()

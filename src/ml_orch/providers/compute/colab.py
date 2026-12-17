@@ -11,11 +11,12 @@ import re
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from builtins import list as List
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from http.client import HTTPException, HTTPMessage
 from pathlib import Path
 from threading import RLock
@@ -56,6 +57,8 @@ _CAPS = ComputeCapabilities(
     max_session_s=86400,
     billing_unit=BillingUnit.CU,
     supports_self_release=True,
+    supports_recycle=True,
+    supports_input_cache=True,
     supports_native_deadline=False,
     supports_port_forward=True,
     max_concurrent_tunnels_per_lease=1,
@@ -236,6 +239,9 @@ def _ssh_config(binary: str, session: str, key: Path, force: bool) -> str:
 _BOOTSTRAP = """import json,os,subprocess,sys
 cmd,env,cwd=json.loads({payload})
 os.umask(0o077)
+env["ML_ORCH_LEASE_TAG"] = {lease}
+env["ML_ORCH_CACHE_DIR"] = os.path.join(env.get("ML_ORCH_STATE_DIR","/content/ml-orch"),"cache","inputs")
+{prepare}
 with open('/tmp/ml-orch-node.log','ab') as log:
     p=subprocess.Popen(cmd,env={**os.environ,**env},cwd=cwd,start_new_session=True,
         stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
@@ -243,6 +249,95 @@ try:
     sys.exit(p.wait(timeout=1))
 except subprocess.TimeoutExpired:
     pass
+"""
+
+
+_RECYCLE = r"""
+import fcntl,re,shutil,signal,time
+from pathlib import Path
+lease = env["ML_ORCH_LEASE_TAG"]
+root = Path(env.get("ML_ORCH_STATE_DIR", "/content/ml-orch"))
+if not root.is_absolute() or root.resolve() != root or root == Path("/"):
+    raise ValueError("unsafe runtime directory")
+root.mkdir(mode=0o700, parents=True, exist_ok=True)
+rotation = (root / ".rotation.lock").open("a")
+fcntl.flock(rotation, fcntl.LOCK_EX)
+epoch = int(env.get("ML_ORCH_LEASE_EPOCH", "1"))
+guard = root / "guard"
+token = env.get("ML_ORCH_HANDOFF_TOKEN")
+
+parents, tagged, excluded = {}, set(), {1, os.getpid()}
+for proc in Path("/proc").glob("[0-9]*"):
+    pid = int(proc.name)
+    try:
+        parents[pid] = int((proc/"stat").read_text().rsplit(")",1)[1].split()[1])
+        entries = (proc/"environ").read_bytes().split(b"\0")
+        if ("ML_ORCH_IDLE_GUARD="+lease).encode() in entries:
+            excluded.add(pid)
+        if ("ML_ORCH_LEASE_TAG="+lease).encode() in entries:
+            if token and ("ML_ORCH_HANDOFF_TOKEN="+token).encode() in entries:
+                # A lost SSH reply can cause replay after the new node started.
+                sys.exit(0)
+            tagged.add(pid)
+    except (OSError,IndexError,ValueError):
+        continue
+if (guard / "state.json").exists():
+    from ml_orch.node.idle_guard import IdleGuard
+    IdleGuard(guard,lease).begin_rotation(epoch-1,epoch)
+pid = os.getppid()
+while pid and pid not in excluded:
+    excluded.add(pid)
+    pid = parents.get(pid)
+tagged -= excluded
+while extra := {pid for pid,parent in parents.items() if parent in tagged} - tagged - excluded:
+    tagged.update(extra)
+def alive(pid):
+    try:
+        return (Path("/proc")/str(pid)/"stat").read_text().rsplit(")",1)[1].split()[0] != "Z"
+    except FileNotFoundError:
+        return False
+for sig,delay in ((signal.SIGTERM,3),(signal.SIGKILL,2)):
+    for pid in tagged:
+        try:
+            os.kill(pid,sig)
+        except ProcessLookupError:
+            pass
+    end = time.monotonic()+delay
+    while tagged and time.monotonic()<end:
+        tagged = {pid for pid in tagged if alive(pid)}
+        if tagged:
+            time.sleep(.05)
+if tagged:
+    raise RuntimeError("runtime still alive")
+locks = []
+for name in ("runtime.lock","job.lock"):
+    lock = (root/name).open("a")
+    fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+    locks.append(lock)
+if env.get("ML_ORCH_GPU_IDS") or Path("/dev/nvidia0").exists():
+    end = time.monotonic()+5
+    def query(option):
+        return subprocess.check_output(["nvidia-smi",option,"--format=csv,noheader,nounits"],
+            timeout=max(.01,end-time.monotonic()), text=True).strip()
+    while True:
+        try:
+            rows = query("--query-gpu=memory.free,memory.total").splitlines()
+            sizes = [tuple(map(int,row.split(","))) for row in rows]
+            if sizes and all(0 < total*.85 <= free <= total for free,total in sizes) and not query("--query-compute-apps=gpu_uuid"):
+                break
+        except (OSError,ValueError,subprocess.SubprocessError):
+            pass
+        if time.monotonic() >= end:
+            sys.exit(42)
+        time.sleep(.1)
+for entry in root.iterdir():
+    if entry.name in ("runtime_wal.json","runtime.lock","job.lock"):
+        entry.unlink()
+    elif re.fullmatch("[0-9a-f]{32}",entry.name) and entry.is_dir() and not entry.is_symlink():
+        shutil.rmtree(entry)
+log = Path("/tmp/ml-orch-node.log")
+if log.exists() and not log.is_symlink() and log.stat().st_size > 16 << 20:
+    log.write_bytes(b"")
 """
 
 
@@ -513,11 +608,29 @@ class ColabProvider:
         return _session_name(name)
 
     def recycle(self, lease_id: str, config: NodeBootstrapConfig) -> None:
-        raise UnsupportedCapabilityError("recycle implemented in M3.2")
+        with self._lock:
+            self.disconnect(lease_id)
+            self._launch(lease_id, config, recycle=True)
 
     def bootstrap(self, lease_id: str, config: NodeBootstrapConfig) -> None:
-        payload = json.dumps([config.command, dict(config.env), config.working_dir])
-        script = _BOOTSTRAP.replace("{payload}", repr(payload))
+        self._launch(lease_id, config, recycle=False)
+
+    def _launch(
+        self, lease_id: str, config: NodeBootstrapConfig, *, recycle: bool
+    ) -> None:
+        env = dict(config.env)
+        if (
+            (recycle or float(env.get("ML_ORCH_IDLE_WATCHDOG_TIMEOUT_S", "0")) > 0)
+            and env.get("ML_ORCH_DRIVE_FILE")
+            and env.get("ML_ORCH_DRIVE_UNLINK", "1") == "1"
+        ):
+            raise UnsupportedCapabilityError("warm reuse requires reusable credentials")
+        payload = json.dumps([config.command, env, config.working_dir])
+        script = (
+            _BOOTSTRAP.replace("{lease}", repr(lease_id))
+            .replace("{prepare}", _RECYCLE if recycle else "")
+            .replace("{payload}", repr(payload))
+        )
         with self._lock:
             try:
                 session = self._session(lease_id)
@@ -538,12 +651,16 @@ class ColabProvider:
                     config.startup_timeout_s,
                     script,
                 )
+                if recycle and result.returncode == 42:
+                    raise HardwareIncompatibleError("GPU unavailable after recycle")
                 if not result.returncode:
                     return
             except (OSError, subprocess.SubprocessError, RuntimeError):
                 # CLI errors may include an echo of stdin. Discard the exception chain.
                 pass
-            raise RuntimeError("Colab bootstrap failed")
+            raise RuntimeError(
+                "Colab recycle failed" if recycle else "Colab bootstrap failed"
+            )
 
     def connect(self, lease_id: str, remote_port: int, *, force: bool = False) -> str:
         if type(remote_port) is not int or not 1 <= remote_port <= 65535:
@@ -643,6 +760,7 @@ def colab_node_bootstrap_config(
     policy: StorageProxyPolicy,
     credentials_json: str | None = None,
     credentials_file: Path | None = None,
+    unlink_credentials_file: bool = True,
     state_dir: Path = Path("/content/ml-orch"),
     port: int = 8080,
 ) -> NodeBootstrapConfig:
@@ -660,6 +778,7 @@ def colab_node_bootstrap_config(
         "ML_ORCH_DRIVE_FOLDER": root_folder_id,
         "ML_ORCH_STORAGE_POLICY": policy.to_json().decode(),
         "ML_ORCH_STATE_DIR": state_dir.as_posix(),
+        "ML_ORCH_CACHE_DIR": (state_dir / "cache" / "inputs").as_posix(),
         "ML_ORCH_PORT": str(port),
     }
     if credentials_json is not None:
@@ -667,14 +786,17 @@ def colab_node_bootstrap_config(
     else:
         assert credentials_file is not None
         env["ML_ORCH_DRIVE_FILE"] = credentials_file.as_posix()
+        env["ML_ORCH_DRIVE_UNLINK"] = "1" if unlink_credentials_file else "0"
     return NodeBootstrapConfig(
         ("python3", "-m", "ml_orch.providers.compute.colab"), env
     )
 
 
 def run_colab_node() -> None:
-    from ml_orch.node.runtime_service import RuntimeService
-    from ml_orch.node.storage_proxy import StorageProxyCore
+    from ml_orch.node.idle_guard import IdleGuard
+    from ml_orch.node.input_cache import InputCache
+    from ml_orch.node.runtime_service import RuntimeService, _boot_id
+    from ml_orch.node.storage_proxy import StorageProxyCore, bind_policy
     from ml_orch.providers.storage.gdrive import (
         GoogleDriveBackend,
         GoogleDriveCredentials,
@@ -682,14 +804,20 @@ def run_colab_node() -> None:
 
     raw = os.environ.pop("ML_ORCH_DRIVE_JSON", None)
     filename = os.environ.pop("ML_ORCH_DRIVE_FILE", None)
+    timeout = float(os.getenv("ML_ORCH_IDLE_WATCHDOG_TIMEOUT_S", "0"))
+    epoch = int(os.getenv("ML_ORCH_LEASE_EPOCH", "0"))
     if filename:
+        unlink = os.getenv("ML_ORCH_DRIVE_UNLINK", "1") == "1"
+        if unlink and (timeout > 0 or epoch > 0):
+            raise UnsupportedCapabilityError("warm reuse requires reusable credentials")
         path = Path(filename)
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(fd, "rb") as stream:
             mode = os.fstat(stream.fileno()).st_mode
             if not stat.S_ISREG(mode) or stat.S_IMODE(mode) != 0o600:
                 raise PermissionError("OAuth file must be a regular 0600 file")
-            path.unlink()
+            if unlink:
+                path.unlink()
             raw = stream.read().decode()
     if not raw:
         raise ValueError("missing Drive credentials")
@@ -698,23 +826,64 @@ def run_colab_node() -> None:
     except (TypeError, ValueError):
         raise ValueError("invalid Drive credentials") from None
     policy = StorageProxyPolicy.from_json(os.environ["ML_ORCH_STORAGE_POLICY"])
-    if policy.active_attempt_id == "{attempt_id}":
-        attempt = os.environ["ML_ORCH_ATTEMPT_ID"]
-        prefix = policy.remote_write_prefix.replace(
-            "{track_id}", os.environ["ML_ORCH_TRACK_ID"]
-        ).replace("{attempt_id}", attempt)
-        policy = replace(policy, active_attempt_id=attempt, remote_write_prefix=prefix)
-    elif (
-        os.environ.get("ML_ORCH_ATTEMPT_ID", policy.active_attempt_id)
-        != policy.active_attempt_id
-    ):
-        raise ValueError("storage policy does not match controller attempt")
+    attempt = os.getenv("ML_ORCH_ATTEMPT_ID")
+    track = os.getenv("ML_ORCH_TRACK_ID")
+    if attempt and track:
+        policy = bind_policy(policy, track, attempt)
+    elif policy.active_attempt_id != "{attempt_id}" and epoch:
+        raise ValueError("recycle requires an attempt policy template")
+    deferred = policy.active_attempt_id == "{attempt_id}"
     backend = GoogleDriveBackend(credentials, os.environ["ML_ORCH_DRIVE_FOLDER"])
+    root = Path(os.environ["ML_ORCH_STATE_DIR"])
+    guard = None
+    if timeout > 0:
+        lease = os.environ["ML_ORCH_LEASE_ID"]
+        guard = IdleGuard(
+            root / "guard", lease, boot_id=_boot_id(), require_process=True
+        )
+        expiry = os.getenv("ML_ORCH_LEASE_EXPIRES_AT_S")
+        guard.arm(epoch, timeout, lease_expires_at_s=float(expiry) if expiry else None)
+        if not guard.running():
+            child_env = {
+                k: v for k, v in os.environ.items() if not k.startswith("ML_ORCH_")
+            }
+            child_env["ML_ORCH_IDLE_GUARD"] = lease
+            child = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "ml_orch.node.idle_guard",
+                    "--lease-id",
+                    lease,
+                    "--guard-dir",
+                    str(guard.root),
+                    "--job-lock",
+                    str(root / "job.lock"),
+                    "--release-cmd",
+                    sys.executable,
+                    "-c",
+                    "from ml_orch.providers.compute.colab import colab_self_release_or_raise as release; release()",
+                ],
+                start_new_session=True,
+                env=child_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            until = time.monotonic() + 5
+            while not guard.running():
+                if child.poll() is not None or time.monotonic() >= until:
+                    raise RuntimeError("idle guard did not start")
+                time.sleep(0.05)
     service = RuntimeService(
-        Path(os.environ["ML_ORCH_STATE_DIR"]),
-        StorageProxyCore(backend, policy),
-        expected_attempt_id=policy.active_attempt_id,
-        remote_prefix=policy.remote_write_prefix,
+        root,
+        StorageProxyCore(backend, policy, input_cache=InputCache.from_env()),
+        expected_attempt_id=None if deferred else policy.active_attempt_id,
+        remote_prefix=None if deferred else policy.remote_write_prefix,
+        lease_epoch=epoch,
+        handoff_token=os.getenv("ML_ORCH_HANDOFF_TOKEN"),
+        idle_guard=guard,
+        idle_watchdog_timeout_s=timeout,
         supports_self_release=True,
         on_terminal=colab_self_release_or_raise,
     )

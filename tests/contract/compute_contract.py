@@ -19,6 +19,8 @@ from ml_orch.contracts.enums import (
 )
 from ml_orch.contracts.errors import (
     AllocationAmbiguousError,
+    HardwareIncompatibleError,
+    TargetUnavailableError,
     UnsupportedCapabilityError,
 )
 
@@ -91,6 +93,25 @@ def run_compute_provider_contract(
         if billing:
             assert billing.billing_unit == caps.billing_unit
         provider.bootstrap(key, bootstrap)
+        if caps.supports_recycle:
+            config = replace(
+                bootstrap,
+                env={
+                    **bootstrap.env,
+                    "ML_ORCH_LEASE_EPOCH": "1",
+                    "ML_ORCH_HANDOFF_TOKEN": uuid4().hex,
+                },
+            )
+            for _ in range(2):
+                provider.recycle(key, config)
+                current = provider.inspect(key)
+                assert (
+                    current.lease_id == key
+                    and current.state is ProviderInstanceState.RUNNING
+                )
+                assert [
+                    item for item in provider.list() if item.lease_id == key
+                ] == listed
         if caps.supports_port_forward:
             try:
                 for _ in range(limit or 1):
@@ -110,6 +131,14 @@ def run_compute_provider_contract(
         else:
             with pytest.raises(UnsupportedCapabilityError):
                 provider.connect(key, port)
+        inject = getattr(provider, "mark_unhealthy", None)
+        if caps.supports_recycle and callable(inject):
+            inject(key, "fault injection")
+            assert provider.inspect(key).state is ProviderInstanceState.UNHEALTHY
+            with pytest.raises(
+                (OSError, TargetUnavailableError, HardwareIncompatibleError)
+            ):
+                provider.recycle(key, bootstrap)
         if caps.resource_ownership is ResourceOwnership.SHARED_RESERVED:
             other = provider.acquire(uuid4().hex, hardware)
             try:
@@ -136,6 +165,11 @@ def run_compute_provider_contract(
     assert provider.release(key)
     eventually(lambda: provider.inspect(key).state is ProviderInstanceState.ABSENT)
     eventually(lambda: all(item.lease_id != key for item in provider.list()))
+    if caps.supports_recycle:
+        with pytest.raises(
+            (OSError, RuntimeError, TargetUnavailableError, HardwareIncompatibleError)
+        ):
+            provider.recycle(key, bootstrap)
     if not caps.allocation.supports_lookup_by_request_id:
         return
     missing = uuid4().hex

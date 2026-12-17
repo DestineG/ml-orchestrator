@@ -506,6 +506,7 @@ class Reconciler:
                 key = l.descriptor.lease_id
                 config = target.bootstrap_config or self.resolver.bootstrap_config
                 env = dict(config.env)
+                env.update(self.resolver._idle_env(l, target))
                 for name in (
                     "ML_ORCH_ATTEMPT_ID",
                     "ML_ORCH_GENERATION",
