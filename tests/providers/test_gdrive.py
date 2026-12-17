@@ -40,6 +40,12 @@ class Drive:
         self.batches = self.refreshes = self.starts = 0
         self.incomplete = False
         self.partial = False
+        self.requests: list[str] = []
+        self.truncate = ""
+        self.remaining = 0
+        self.chunk_failure = 0
+        self.repeat_token = False
+        self.token = "valid"
         self.bad_range = False
         self.token_error = 0
         self.bad_field = ""
@@ -76,10 +82,14 @@ def drive(monkeypatch: pytest.MonkeyPatch) -> Iterator[Drive]:
             for key, value in headers.items():
                 self.send_header(key, value)
             self.send_header("Content-Length", str(len(body)))
+            if d.remaining and self.path.startswith(d.truncate) and body:
+                d.remaining -= 1
+                body = body[: len(body) // 2]
             self.end_headers()
             self.wfile.write(body)
 
         def handle_request(self) -> None:
+            d.requests.append(self.command + " " + self.path)
             url = urlsplit(self.path)
             params = parse_qs(url.query)
             path = url.path
@@ -101,7 +111,7 @@ def drive(monkeypatch: pytest.MonkeyPatch) -> Iterator[Drive]:
                         {"error": "invalid_grant", "error_description": "secret"},
                     )
                 else:
-                    self.reply(200, {"access_token": "valid", "expires_in": 3600})
+                    self.reply(200, {"access_token": d.token, "expires_in": 3600})
             elif self.headers.get("Authorization") != "Bearer valid":
                 self.reply(401)
             elif d.failures:
@@ -138,6 +148,27 @@ def drive(monkeypatch: pytest.MonkeyPatch) -> Iterator[Drive]:
                 assert self.command == "PUT"
                 cr = self.headers.get("Content-Range")
                 d.ranges.append(cr)
+                if cr and cr.startswith("bytes */"):
+                    assert self.headers["Content-Length"] == "0" and not data
+                    if key in d.files:
+                        self.reply(201, d.files[key])
+                    elif d.media[key]:
+                        self.reply(308, Range=f"bytes=0-{len(d.media[key]) - 1}")
+                    else:
+                        self.reply(308)
+                    return
+                if d.chunk_failure:
+                    status, d.chunk_failure = d.chunk_failure, 0
+                    if status == -1:
+                        # The connection drops after the first 1234 bytes reach Drive.
+                        d.media[key] += data[:1234]
+                        self.close_connection = True
+                    else:
+                        self.reply(
+                            status,
+                            {"error": {"errors": [{"reason": "rateLimitExceeded"}]}},
+                        )
+                    return
                 if data:
                     match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", cr or "")
                     assert match and int(match[1]) == len(d.media[key])
@@ -165,6 +196,7 @@ def drive(monkeypatch: pytest.MonkeyPatch) -> Iterator[Drive]:
                 d.files[key] = item
                 self.reply(200, item)
             elif path == "/drive/v3/files":
+                assert params["pageSize"] == ["1000"]
                 assert params["q"] == ["'folder' in parents and trashed = false"]
                 assert params["fields"] == [
                     "nextPageToken,incompleteSearch,files(id,name,description,size,sha256Checksum,appProperties)"
@@ -178,6 +210,8 @@ def drive(monkeypatch: pytest.MonkeyPatch) -> Iterator[Drive]:
                 }
                 if index + 2 < len(files):
                     page["nextPageToken"] = str(index + 2)
+                if d.repeat_token:
+                    page["nextPageToken"] = "2"
                 self.reply(200, page)
             elif not path.startswith("/drive/v3/files/") or key not in d.files:
                 self.reply(404)
@@ -420,3 +454,168 @@ def test_long_uri_avoids_app_properties_limit(drive: Drive, tmp_path: Path) -> N
     assert headed is not None and headed.uri == long_uri
     listed = store.list("tracks/track-20261217-longname/")
     assert [item.uri for item in listed.items] == [long_uri]
+
+
+@pytest.mark.parametrize("operation", ["head", "list", "get", "put", "ids", "token"])
+@pytest.mark.parametrize("failures", [1, 3])
+def test_incomplete_reads(
+    drive: Drive, tmp_path: Path, operation: str, failures: int
+) -> None:
+    store = drive.backend()
+    source = tmp_path / "data"
+    source.write_bytes(b"abcdefgh")
+    ref = store.put_file(str(source), "foo")
+    dest = tmp_path / "nested" / "dest"
+    key = "/drive/v3/files/" + ref.object_id
+    drive.truncate = {
+        "head": key + "?fields",
+        "get": key + "?alt",
+        "list": "/drive/v3/files?",
+        "put": "/session/",
+        "ids": "/drive/v3/files/generateIds",
+        "token": "/token",
+    }[operation]
+    drive.remaining = failures
+    if operation == "token":
+        drive.credentials.access_token = ""
+
+    def run() -> None:
+        if operation == "head":
+            assert store.head(ref.object_id) == ref
+        elif operation == "list":
+            assert len(store.list("").items) == 1
+        elif operation == "get":
+            store.get_file(ref, str(dest))
+            assert dest.read_bytes() == source.read_bytes()
+        elif operation == "put":
+            assert store.put_file(str(source), "bar").sha256 == ref.sha256
+        else:
+            assert store.pregenerate_id()
+
+    if failures == 3:
+        with pytest.raises(OSError, match="Drive transport error: IncompleteRead"):
+            run()
+        if operation == "get":
+            assert not list(dest.parent.iterdir())
+    else:
+        run()
+    assert drive.remaining == 0
+    if operation == "put":
+        assert drive.ranges == ["bytes 0-7/8"] * 2 + ["bytes */8"] * min(failures, 2)
+        assert drive.starts == 2
+
+
+@pytest.mark.parametrize("status", [-1, 429, 403, 503, 308])
+def test_resume_chunk(drive: Drive, tmp_path: Path, status: int) -> None:
+    path = tmp_path / "data"
+    path.write_bytes(bytes(range(256)) * 2048)
+    drive.chunk_failure = status
+    ref = drive.backend().put_file(str(path), "data")
+    assert drive.media[ref.object_id] == path.read_bytes()
+    assert drive.ranges[0] == "bytes 0-262143/524288"
+    if status == 308:
+        assert drive.ranges[1] == drive.ranges[0]
+    else:
+        assert drive.ranges[1] == "bytes */524288"
+        assert drive.ranges[2] == (
+            "bytes 1234-263377/524288" if status == -1 else drive.ranges[0]
+        )
+
+
+def test_put_conflict(drive: Drive, tmp_path: Path) -> None:
+    path = tmp_path / "data"
+    path.write_bytes(b"abc")
+    drive.chunk_failure = 409
+    with pytest.raises(StorageConflictError):
+        drive.backend().put_file(str(path), "foo")
+    assert drive.ranges == ["bytes 0-2/3"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"parents": ["other"]},
+        {"parents": "otherfolder"},
+        {"trashed": True},
+        {"appProperties": {}},
+        {"appProperties": {"ml_orch_uri": "foo"}},
+    ],
+)
+def test_foreign_scope(drive: Drive, tmp_path: Path, change: dict[str, object]) -> None:
+    store = drive.backend()
+    path = tmp_path / "data"
+    path.write_bytes(b"abc")
+    ref = store.put_file(str(path), "foo")
+    drive.files[ref.object_id].update(change)
+    drive.requests.clear()
+    store.delete(ref)
+    with pytest.raises(FileNotFoundError):
+        store.get_file(ref, str(path))
+    assert len(drive.requests) == 2
+    assert all(
+        r.startswith(f"GET /drive/v3/files/{ref.object_id}?fields=")
+        for r in drive.requests
+    )
+
+
+@pytest.mark.parametrize("uri", ["", "  ", "a\r", "b\n", "a\x00b", "\x1f", "a\x7f"])
+def test_invalid_uri(drive: Drive, uri: str) -> None:
+    with pytest.raises(ValueError):
+        drive.backend().put_file(__file__, uri)
+    assert not drive.requests
+
+
+@pytest.mark.parametrize("field", ["size", "sha256Checksum", "ml_orch_packaging"])
+def test_corrupt_metadata(drive: Drive, field: str) -> None:
+    store = drive.backend()
+    bad = store.put_file(__file__, "bad")
+    good = store.put_file(__file__, "good")
+    item = drive.files[bad.object_id]
+    target = item["appProperties"] if field == "ml_orch_packaging" else item
+    target.pop(field)
+    with pytest.raises(StorageIntegrityError):
+        store.head(bad.object_id)
+    target[field] = "broken"
+    with pytest.raises(StorageIntegrityError):
+        store.head(bad.object_id)
+    assert [obj.object_id for obj in store.list("").items] == [good.object_id]
+
+
+def test_listing_guard(drive: Drive) -> None:
+    store = drive.backend()
+    descriptions: list[object] = [None, [], "x\n", "   ", "ok"]
+    for desc in descriptions:
+        ref = store.put_file(__file__, "ok")
+        drive.files[ref.object_id]["description"] = desc
+    assert [obj.uri for obj in store.list("").items] == ["ok"]
+    drive.repeat_token = True
+    with pytest.raises(OSError, match="Repeated Drive pageToken"):
+        store.list("")
+
+
+def test_warning_failure(drive: Drive) -> None:
+    def warn(used: float, limit: float) -> None:
+        raise RuntimeError()
+
+    store = drive.backend(on_quota_warning=warn, quota_warning_threshold=0)
+    ref = store.put_file(__file__, "ok")
+    assert store.head(ref.object_id) == ref
+
+
+def test_invalid_token(drive: Drive) -> None:
+    store = drive.backend()
+    drive.credentials.access_token = drive.token = "bad\u00e9"
+    with pytest.raises(StorageAuthExpiredError):
+        store.list("")
+    drive.credentials.access_token = ""
+    with pytest.raises(StorageAuthExpiredError):
+        store.list("")
+    assert drive.requests == ["POST /token"]
+
+
+def test_empty_upload_no_range(drive: Drive, tmp_path: Path) -> None:
+    path = tmp_path / "empty"
+    path.touch()
+    drive.chunk_failure = 503
+    assert drive.backend().put_file(str(path), "empty").size == 0
+    assert drive.ranges == [None, "bytes */0", None]

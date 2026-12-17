@@ -11,14 +11,14 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
-from http.client import HTTPResponse
+from http.client import HTTPException, HTTPResponse, IncompleteRead
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from typing import Any, cast
-from urllib.error import HTTPError
+from typing import Any, TypeVar, cast
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
@@ -39,6 +39,7 @@ from ml_orch.contracts.storage import (
     StorageCapabilities,
 )
 
+_T = TypeVar("_T")
 _FIELDS = "id,name,description,size,sha256Checksum,parents,appProperties"
 _LIMIT_GB = 750.0
 _BLOCK = 256 * 1024
@@ -108,7 +109,11 @@ def _rate_limited(status: int, body: bytes) -> bool:
 
 
 class GoogleDriveBackend:
-    """One Drive folder. Quota warnings report (uploaded GB, limit GB) per instance."""
+    """One Drive folder. Quota warnings report (uploaded GB, limit GB) per instance.
+
+    Drive appProperties are scoped to the OAuth client_id. The controller
+    and remote Colab node must use the same client_id.
+    """
 
     def __init__(
         self,
@@ -189,6 +194,11 @@ class GoogleDriveBackend:
                 and creds.access_token
                 and creds.expires_at_s > time.time() + 120
             ):
+                if (
+                    not creds.access_token.isascii()
+                    or not creds.access_token.isprintable()
+                ):
+                    raise StorageAuthExpiredError()
                 return creds.access_token
             if not creds.refresh_token:
                 raise StorageAuthExpiredError()
@@ -200,79 +210,100 @@ class GoogleDriveBackend:
                     "grant_type": "refresh_token",
                 }
             ).encode()
-            with self._request("POST", creds.token_uri, body, oauth=True) as response:
-                try:
-                    payload = json.load(response)
-                    token = payload["access_token"]
-                    if (
-                        not isinstance(token, str)
-                        or not token
-                        or not token.isprintable()
-                    ):
-                        raise StorageAuthExpiredError()
-                    creds.expires_at_s = time.time() + float(
-                        payload.get("expires_in", 3600)
-                    )
-                    creds.access_token = token
-                    return token
-                except (KeyError, TypeError, ValueError):
-                    raise StorageAuthExpiredError() from None
+            try:
+                payload = self._request(
+                    "POST", creds.token_uri, json.load, body, oauth=True
+                )
+                token = payload["access_token"]
+                if (
+                    not isinstance(token, str)
+                    or not token
+                    or not token.isascii()
+                    or not token.isprintable()
+                ):
+                    raise StorageAuthExpiredError()
+                creds.expires_at_s = time.time() + float(
+                    payload.get("expires_in", 3600)
+                )
+                creds.access_token = token
+                return token
+            except (KeyError, TypeError, ValueError):
+                raise StorageAuthExpiredError() from None
 
     def _request(
         self,
         method: str,
         url: str,
+        read: Callable[[HTTPResponse], _T],
         data: bytes | None = None,
         headers: dict[str, str] | None = None,
         *,
         oauth: bool = False,
-    ) -> HTTPResponse:
+        upload_size: int | None = None,
+    ) -> _T:
         refreshed = False
         retries = 0
         while True:
             req = Request(url, data=data, headers=headers or {}, method=method)
             if not oauth:
                 token = self._get_access_token()
-                if not token.isascii() or not token.isprintable():
-                    raise StorageAuthExpiredError()
                 req.add_unredirected_header("Authorization", "Bearer " + token)
             try:
-                return cast(HTTPResponse, self._opener.open(req, timeout=120))
-            except HTTPError as error:
-                status = error.code
-                if status == 308 and method == "PUT":
-                    return cast(HTTPResponse, error)
-                with error:
-                    body = error.read()
-            if oauth and (status in (400, 401) or b"invalid_grant" in body):
-                raise StorageAuthExpiredError()
-            if status == 401:
-                if refreshed:
+                try:
+                    response = cast(HTTPResponse, self._opener.open(req, timeout=120))
+                except HTTPError as error:
+                    status = error.code
+                    with error:
+                        if status == 308 and method == "PUT":
+                            return read(cast(HTTPResponse, error))
+                        body = error.read(65536)
+                else:
+                    with response:
+                        return read(response)
+            except (URLError, TimeoutError, OSError, HTTPException) as exc:
+                if retries >= self._retries or (method == "POST" and not oauth):
+                    if isinstance(exc, HTTPException):
+                        raise OSError(
+                            f"Drive transport error: {type(exc).__name__}"
+                        ) from exc
+                    raise
+            else:
+                if oauth and (status in (400, 401) or b"invalid_grant" in body):
                     raise StorageAuthExpiredError()
-                with self._credentials._lock:
-                    if token == self._credentials.access_token:
-                        self._get_access_token(force_refresh=True)
-                refreshed = True
-                continue
-            if status == 409:
-                raise StorageConflictError()
-            if status == 404:
-                raise FileNotFoundError("Drive resource not found")
-            limited = _rate_limited(status, body)
-            if retries >= self._retries or not (limited or 500 <= status < 600):
-                if limited:
-                    raise StorageRateLimitError()
-                raise OSError(f"Drive request failed (HTTP {status})")
+                if status == 401:
+                    if refreshed:
+                        raise StorageAuthExpiredError()
+                    with self._credentials._lock:
+                        if token == self._credentials.access_token:
+                            self._get_access_token(force_refresh=True)
+                    refreshed = True
+                    continue
+                if status == 409:
+                    raise StorageConflictError()
+                if status == 404:
+                    raise FileNotFoundError("Drive resource not found")
+                limited = _rate_limited(status, body)
+                if retries >= self._retries or not (limited or 500 <= status < 600):
+                    if limited:
+                        raise StorageRateLimitError()
+                    raise OSError(f"Drive request failed (HTTP {status})")
             time.sleep(self._backoff * 2**retries)
             retries += 1
+            if upload_size is not None:
+                # A failed chunk may already be committed. Retry only the
+                # status probe until Drive tells us where to resume.
+                data = b""
+                headers = {
+                    "Content-Length": "0",
+                    "Content-Range": f"bytes */{upload_size}",
+                }
 
     def pregenerate_id(self) -> str:
         with self._id_lock:
             if not self._ids:
-                with self._request(
-                    "GET", self._api + "/generateIds?count=10&space=drive"
-                ) as response:
-                    ids = json.load(response)["ids"]
+                ids = self._request(
+                    "GET", self._api + "/generateIds?count=10&space=drive", json.load
+                )["ids"]
                 if not ids:
                     raise OSError("Drive returned no IDs")
                 self._ids.extend(ids)
@@ -286,6 +317,12 @@ class GoogleDriveBackend:
         object_id: str | None = None,
         packaging: ObjectPackaging = ObjectPackaging.FILE,
     ) -> ObjectRef:
+        if (
+            not isinstance(uri, str)
+            or not uri.strip()
+            or re.search(r"[\x00-\x1f\x7f]", uri)
+        ):
+            raise ValueError("Invalid Drive object URI")
         metadata: dict[str, object] = {
             "name": uri.rsplit("/", 1)[-1],
             "description": uri,
@@ -304,17 +341,17 @@ class GoogleDriveBackend:
                 "X-Upload-Content-Length": str(size),
                 "X-Upload-Content-Type": "application/octet-stream",
             }
-            with self._request(
+            session = self._request(
                 "POST",
                 self._upload + "?uploadType=resumable&fields=" + _FIELDS,
+                lambda response: response.headers.get("Location"),
                 json.dumps(metadata).encode(),
                 headers,
-            ) as response:
-                session = response.headers.get("Location")
+            )
             if not session or urlsplit(session)[:2] != urlsplit(self._upload)[:2]:
                 raise OSError("Invalid Drive upload session")
             digest = hashlib.sha256()
-            offset = 0
+            offset = stalled = 0
             while True:
                 chunk = stream.read(min(self._chunk_size, size - offset))
                 end = offset + len(chunk)
@@ -326,20 +363,29 @@ class GoogleDriveBackend:
                 }
                 if size:
                     headers["Content-Range"] = f"bytes {offset}-{end - 1}/{size}"
-                with self._request("PUT", session, chunk, headers) as response:
-                    if response.status != 308:
-                        digest.update(chunk)
-                        result = json.load(response)
-                        break
-                    match = re.fullmatch(
-                        r"bytes=0-(\d+)", response.headers.get("Range", "")
-                    )
-                    acknowledged = int(match[1]) + 1 if match else 0
-                    if not offset < acknowledged <= end or acknowledged >= size:
-                        raise StorageIntegrityError("Invalid Drive upload progress")
-                    digest.update(chunk[: acknowledged - offset])
-                    offset = acknowledged
-                    stream.seek(offset)
+                progress = self._request(
+                    "PUT", session, _upload_progress, chunk, headers, upload_size=size
+                )
+                if isinstance(progress, dict):
+                    digest.update(chunk)
+                    result = progress
+                    break
+                if (
+                    progress < offset
+                    or progress > end
+                    or (size > 0 and progress >= size)
+                ):
+                    raise StorageIntegrityError("Invalid Drive upload progress")
+                if progress == offset:
+                    if stalled >= self._retries:
+                        raise OSError("Drive upload stalled")
+                    time.sleep(self._backoff * 2**stalled)
+                    stalled += 1
+                else:
+                    stalled = 0
+                digest.update(chunk[: progress - offset])
+                offset = progress
+                stream.seek(offset)
             if (
                 end != size
                 or stream.read(1)
@@ -351,7 +397,8 @@ class GoogleDriveBackend:
                 raise StorageIntegrityError()
         used_gb = self._window(size) / 1e9
         if self._warning and used_gb >= self._threshold * _LIMIT_GB:
-            self._warning(used_gb, _LIMIT_GB)
+            with suppress(Exception):
+                self._warning(used_gb, _LIMIT_GB)
         return ObjectRef(
             "gdrive", result["id"], uri, None, size, digest.hexdigest(), packaging
         )
@@ -361,87 +408,116 @@ class GoogleDriveBackend:
 
     def head(self, object_id: str) -> ObjectRef | None:
         try:
-            with self._request(
+            item = self._request(
                 "GET",
                 self._file_url(object_id)
                 + "?fields=id,name,description,size,sha256Checksum,trashed,parents,appProperties",
-            ) as response:
-                item = json.load(response)
+                json.load,
+            )
         except FileNotFoundError:
             return None
-        if item.get("trashed") or self.namespace_id not in item.get("parents", []):
+        parents = item.get("parents")
+        if (
+            item.get("trashed")
+            or not isinstance(parents, list)
+            or self.namespace_id not in parents
+        ):
             return None
-        props = item.get("appProperties", {})
         uri = _extract_uri(item)
         if not uri:
             return None
-        if item.get("id") != object_id or not item.get("sha256Checksum"):
+        if item.get("id") != object_id:
             raise StorageIntegrityError()
-        return ObjectRef(
-            "gdrive",
-            item["id"],
-            uri,
-            None,
-            int(item["size"]),
-            item["sha256Checksum"],
-            _packaging(props),
-        )
+        try:
+            return ObjectRef(
+                "gdrive",
+                object_id,
+                uri,
+                None,
+                _size(item),
+                item["sha256Checksum"],
+                _packaging(item),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise StorageIntegrityError() from exc
 
     def get_file(self, ref: ObjectRef, local_path: str) -> None:
+        if self.head(ref.object_id) is None:
+            raise FileNotFoundError("Drive resource not found")
         dest = Path(local_path)
-        digest = hashlib.sha256()
-        with (
-            self._request(
-                "GET", self._file_url(ref.object_id) + "?alt=media"
-            ) as response,
-            ExitStack() as cleanup,
-        ):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with ExitStack() as cleanup:
             with NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
                 cleanup.callback(Path(tmp.name).unlink, missing_ok=True)
-                while data := response.read(1024 * 1024):
-                    digest.update(data)
-                    tmp.write(data)
-                if tmp.tell() != ref.size or digest.hexdigest() != ref.sha256:
-                    raise StorageIntegrityError()
+
+                def download(response: HTTPResponse) -> None:
+                    tmp.seek(0)
+                    tmp.truncate()
+                    digest = hashlib.sha256()
+                    while data := response.read(1024 * 1024):
+                        digest.update(data)
+                        tmp.write(data)
+                    # Sized HTTPResponse reads can return EOF on a short body.
+                    if getattr(response, "length", None):
+                        raise IncompleteRead(b"", response.length)
+                    if tmp.tell() != ref.size or digest.hexdigest() != ref.sha256:
+                        raise StorageIntegrityError()
+
+                self._request(
+                    "GET", self._file_url(ref.object_id) + "?alt=media", download
+                )
+                tmp.flush()
+                os.fsync(tmp.fileno())
             os.replace(tmp.name, dest)
             cleanup.pop_all()
 
     def list(self, prefix: str) -> ListResult:
         folder = self.namespace_id.replace("\\", "\\\\").replace("'", "\\'")
+        seen: set[str] = set()
         params = {
+            "pageSize": "1000",
             "q": f"'{folder}' in parents and trashed = false",
             "fields": "nextPageToken,incompleteSearch,files(id,name,description,size,sha256Checksum,appProperties)",
         }
         items = []
         incomplete = False
         while True:
-            with self._request("GET", self._api + "?" + urlencode(params)) as response:
-                page = json.load(response)
+            page = self._request("GET", self._api + "?" + urlencode(params), json.load)
             incomplete |= bool(page.get("incompleteSearch"))
             for item in page.get("files", []):
-                props = item.get("appProperties", {})
+                if not isinstance(item, dict):
+                    continue
                 uri = _extract_uri(item)
                 if uri and uri.startswith(prefix):
-                    items.append(
-                        ListedObject(
-                            "gdrive",
-                            item["id"],
-                            uri,
-                            None,
-                            int(item["size"]),
-                            item.get("sha256Checksum"),
-                            _packaging(props),
+                    try:
+                        items.append(
+                            ListedObject(
+                                "gdrive",
+                                item["id"],
+                                uri,
+                                None,
+                                _size(item),
+                                item.get("sha256Checksum"),
+                                _packaging(item),
+                            )
                         )
-                    )
-            if not page.get("nextPageToken"):
+                    except (KeyError, TypeError, ValueError):
+                        continue
+            token = page.get("nextPageToken")
+            if not token:
                 return ListResult(tuple(items), incomplete)
-            params["pageToken"] = page["nextPageToken"]
+            if token in seen:
+                raise OSError("Repeated Drive pageToken")
+            seen.add(token)
+            params["pageToken"] = token
 
     def delete(self, ref: ObjectRef) -> None:
-        try:
-            self._request("DELETE", self._file_url(ref.object_id)).close()
-        except FileNotFoundError:
-            pass
+        if self.head(ref.object_id) is None:
+            return
+        with suppress(FileNotFoundError):
+            self._request(
+                "DELETE", self._file_url(ref.object_id), lambda response: None
+            )
 
     def commit_manifest(
         self,
@@ -462,16 +538,37 @@ class GoogleDriveBackend:
             )
 
 
+def _upload_progress(response: HTTPResponse) -> int | dict[str, Any]:
+    if response.status in (200, 201):
+        result = json.load(response)
+        if not isinstance(result, dict):
+            raise StorageIntegrityError()
+        return result
+    if response.status != 308:
+        raise StorageIntegrityError("Unexpected Drive upload status")
+    header = response.headers.get("Range")
+    if header is None:
+        return 0
+    match = re.fullmatch(r"bytes=0-([0-9]{1,19})", header)
+    if not match:
+        raise StorageIntegrityError("Invalid Drive upload range")
+    return int(match[1]) + 1
+
+
 def _extract_uri(item: dict[str, Any]) -> str | None:
-    props = item.get("appProperties", {})
-    if props.get("ml_orch_uri"):
-        return str(props["ml_orch_uri"])
-    if props.get("ml_orch_managed") == "1":
-        desc = item.get("description")
-        if isinstance(desc, str) and desc:
-            return desc
-    return None
+    props = item.get("appProperties")
+    if not isinstance(props, dict) or props.get("ml_orch_managed") != "1":
+        return None
+    uri = props.get("ml_orch_uri", item.get("description"))
+    return uri if isinstance(uri, str) else None
 
 
-def _packaging(props: dict[str, Any]) -> ObjectPackaging:
-    return ObjectPackaging(props.get("ml_orch_packaging", ObjectPackaging.FILE.value))
+def _size(item: dict[str, Any]) -> int:
+    size = item["size"]
+    if not isinstance(size, (int, str)) or not re.fullmatch(r"[0-9]+", str(size)):
+        raise ValueError("Invalid Drive size")
+    return int(size)
+
+
+def _packaging(item: dict[str, Any]) -> ObjectPackaging:
+    return ObjectPackaging(item["appProperties"]["ml_orch_packaging"])
