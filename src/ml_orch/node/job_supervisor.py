@@ -19,7 +19,6 @@ else:
     import fcntl
     import signal
 
-
 def acquire_lock(path: Path) -> BinaryIO:
     handle = path.open("a+b")
     try:
@@ -33,7 +32,6 @@ def acquire_lock(path: Path) -> BinaryIO:
         raise
     return handle
 
-
 def read_state(path: Path) -> bytes:
     # Windows can deny opens briefly while the other process replaces the file.
     if sys.platform == "win32":
@@ -43,7 +41,6 @@ def read_state(path: Path) -> bytes:
             except PermissionError:
                 time.sleep(0.005)
     return path.read_bytes()
-
 
 def atomic_write(path: Path, data: bytes) -> None:
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
@@ -60,6 +57,12 @@ def atomic_write(path: Path, data: bytes) -> None:
         for retry in range(10):
             try:
                 os.replace(tmp, path)
+                if os.name == "posix":
+                    fd = os.open(path.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
                 return
             except PermissionError:
                 if retry == 9:
@@ -68,14 +71,10 @@ def atomic_write(path: Path, data: bytes) -> None:
     finally:
         tmp.unlink(missing_ok=True)
 
-
 def start_ticks(pid: int) -> int | None:
     with suppress(OSError, ValueError, IndexError):
-        return int(
-            Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[19]
-        )
+        return int(Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[19])
     return None
-
 
 def supervise(config: dict[str, Any]) -> int:
     try:
@@ -85,54 +84,50 @@ def supervise(config: dict[str, Any]) -> int:
     with lock:
         return _run(config)
 
-
 def _run(config: dict[str, Any]) -> int:
     control = Path(config["control_path"])
     snapshot = Path(config["state_path"])
     stop = Path(config["env"]["JOB_STOP_FILE"])
-    status: dict[str, Any] = {
-        "fence": config["fence"],
-        "supervisor_pid": os.getpid(),
-        "workload_pid": None,
-        "workload_pgid": None,
-        "workload_start_time_ticks": None,
-        "exit_code": None,
-        "exit_signal": None,
-        "stopped_before_launch": False,
-        "error_signature": None,
-    }
+    status: dict[str, Any] = {"fence": config["fence"], "supervisor_pid": os.getpid(),
+        "workload_pid": None, "workload_pgid": None, "workload_start_time_ticks": None,
+        "exit_code": None, "exit_signal": None, "stopped_before_launch": False, "error_signature": None}
+    claim = snapshot.with_name("launch_claim.json")
+    token = config.get("launch_token")
 
     def save(state: str) -> None:
         status.update(state=state, updated_at_mono_s=time.monotonic())
-        atomic_write(snapshot, json.dumps(status, allow_nan=False).encode())
+        with suppress(OSError):
+            atomic_write(snapshot, json.dumps(status, allow_nan=False).encode())
 
     def refresh() -> bool:
         policy = json.loads(read_state(control))
-        for key in (
-            "policy_rev",
-            "authorized_deadline_mono_s",
-            "hard_deadline_mono_s",
-            "kill_deadline_mono_s",
-            "stop_reason",
-        ):
+        if policy.get("launch_token") != token or (token and (
+                policy["body"]["fence"] != config["fence"] or
+                policy["state"] not in ("STARTING", "RUNNING", "DRAINING"))):
+            return True
+        for key in ("policy_rev", "authorized_deadline_mono_s", "hard_deadline_mono_s",
+                    "kill_deadline_mono_s", "stop_reason"):
             status[key] = policy.get(key)
-        return bool(
-            policy["stop_requested"]
-            or time.monotonic() >= status["authorized_deadline_mono_s"]
-        )
+        return bool(policy["stop_requested"] or time.monotonic() >= status["authorized_deadline_mono_s"])
 
+    def protect() -> None:
+        with suppress(OSError):
+            Path("/proc/self/oom_score_adj").write_text("500")
+
+    if claim.exists() or snapshot.exists():
+        return 1
     if refresh() or stop.exists():
+        if "policy_rev" not in status:
+            return 1
         status.update(stopped_before_launch=True)
         save("STOPPED")
         return 0
+    atomic_write(claim, json.dumps({"launch_token": token, "supervisor_pid": os.getpid()}).encode())
     if sys.platform.startswith("linux"):
         with suppress(OSError, AttributeError):
             ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)
     try:
-        with (
-            open(config["stdout_path"], "ab") as out,
-            open(config["stderr_path"], "ab") as err,
-        ):
+        with open(config["stdout_path"], "ab") as out, open(config["stderr_path"], "ab") as err:
             proc = subprocess.Popen(
                 config["argv"],
                 env=config["env"],
@@ -140,43 +135,54 @@ def _run(config: dict[str, Any]) -> int:
                 stdin=subprocess.DEVNULL,
                 stdout=out,
                 stderr=out if config["stderr_path"] == config["stdout_path"] else err,
+                preexec_fn=protect if os.name == "posix" else None,  # noqa: PLW1509 - dedicated single-threaded supervisor
                 start_new_session=os.name == "posix",
             )
     except (OSError, ValueError):
         status.update(error_signature="launch_failed")
         save("FAILED")
         return 1
-    with suppress(OSError):
-        Path(f"/proc/{proc.pid}/oom_score_adj").write_text("500")
-    status.update(
-        workload_pid=proc.pid,
-        workload_pgid=proc.pid if os.name == "posix" else None,
-        workload_start_time_ticks=start_ticks(proc.pid),
-    )
+    ticks = start_ticks(proc.pid)
+    status.update(workload_pid=proc.pid, workload_pgid=proc.pid if os.name == "posix" else None,
+                  workload_start_time_ticks=ticks)
+
+    def terminate() -> None:
+        with suppress(ProcessLookupError):
+            if sys.platform == "win32":
+                proc.kill()
+            elif ticks is None or start_ticks(proc.pid) in (None, ticks):
+                os.killpg(proc.pid, signal.SIGKILL)
+
     draining = killed = False
-    save("RUNNING")
-    while proc.poll() is None:
-        previous = status.copy()
-        draining = refresh() or draining
-        if draining:
-            stop.touch(exist_ok=True)
-            status["stop_reason"] = status["stop_reason"] or "authorization_expired"
-        state = "DRAINING" if draining else "RUNNING"
-        if previous != status or status["state"] != state:
-            save(state)
-        hard = status["hard_deadline_mono_s"]
-        kill = status["kill_deadline_mono_s"]
-        deadline = min(hard, kill) if kill is not None else hard
-        if time.monotonic() >= deadline:
-            with suppress(ProcessLookupError):
-                if sys.platform == "win32":
-                    proc.kill()
-                else:
-                    os.killpg(proc.pid, signal.SIGKILL)
+    try:
+        save("RUNNING")
+        while proc.poll() is None:
+            previous = status.copy()
+            with suppress(OSError, ValueError, KeyError):
+                draining = refresh() or draining
+            if draining:
+                with suppress(OSError):
+                    stop.touch(exist_ok=True)
+                status["stop_reason"] = status["stop_reason"] or "authorization_expired"
+            state = "DRAINING" if draining else "RUNNING"
+            if previous != status or status["state"] != state:
+                save(state)
+            hard = status["hard_deadline_mono_s"]
+            kill = status["kill_deadline_mono_s"]
+            deadline = min(hard, kill) if kill is not None else hard
+            if time.monotonic() >= deadline:
                 killed = True
-            break
-        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
-    code = proc.wait()
+                break
+            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+    finally:
+        terminate()
+        code = proc.wait()
+        if sys.platform != "win32":
+            until = time.monotonic() + 0.5
+            with suppress(ChildProcessError):
+                while time.monotonic() < until:
+                    if not os.waitpid(-1, os.WNOHANG)[0]:
+                        time.sleep(0.01)
     if code < 0:
         status["exit_signal"] = -code
     elif code <= 255:

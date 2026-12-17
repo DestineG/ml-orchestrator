@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -111,13 +112,33 @@ class LocalDirBackend:
         if object_id is not None:
             raise UnsupportedCapabilityError()
         key = hashlib.sha256(uri.encode()).hexdigest()
-        size, digest = _copy(Path(local_path), self._path(key))
+        target = self._path(key)
+        # Publish complete files with no-replace links, including across processes.
+        with _temporary(self.root) as staged:
+            size, digest = _copy(Path(local_path), staged)
+            try:
+                os.link(staged, target)
+            except FileExistsError:
+                existing = hashlib.sha256()
+                with target.open("rb") as source:
+                    while chunk := source.read(1048576):
+                        existing.update(chunk)
+                if existing.hexdigest() != digest:
+                    raise StorageConflictError()
+
         with _temporary(self.root) as tmp:
             with tmp.open("wb") as out:
                 out.write(canonical_json([uri, packaging.value]))
                 out.flush()
                 os.fsync(out.fileno())
-            os.replace(tmp, self.index / key)
+            try:
+                os.link(tmp, self.index / key)
+            except FileExistsError:
+                if json.loads((self.index / key).read_bytes()) != [
+                    uri,
+                    packaging.value,
+                ]:
+                    raise StorageConflictError()
         return ObjectRef("local_dir", key, uri, None, size, digest, packaging)
 
     def _listed(self, key: str) -> ListedObject | None:
@@ -147,7 +168,7 @@ class LocalDirBackend:
         )
 
     def head(self, object_id: str) -> ObjectRef | None:
-        if len(object_id) != 64:
+        if len(object_id) != 64 or any(c not in "0123456789abcdef" for c in object_id):
             return None
         item = self._listed(object_id)
         if not item:
@@ -202,11 +223,20 @@ class FaultInjectingStorageBackend:
     auth_expired: bool = False
     abort_upload_at_bytes: int | None = None
     disk_full: bool = False
+    upload_delay_s: float = 0
+    timeout_after_commit: bool = False
+    visible_uncommitted_blob: bool = False
+
     _aliases: dict[str, tuple[ObjectRef, ObjectRef]] = field(
         default_factory=dict, init=False
     )
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False)
     partial_upload: Path | None = field(default=None, init=False)
+
+    def _response(self, ref: ObjectRef) -> ObjectRef:
+        if self.timeout_after_commit:
+            raise TimeoutError("lost commit response")
+        return ref
 
     def _check(self) -> None:
         if self.auth_expired:
@@ -231,7 +261,9 @@ class FaultInjectingStorageBackend:
             else self.backend.pregenerate_id()
         )
 
-    def _fault(self, path: str, object_id: str | None) -> None:
+    def _fault(self, path: str, object_id: str | None, uri: str) -> None:
+        if self.upload_delay_s:
+            time.sleep(self.upload_delay_s)
         caps = self.capabilities()
         if object_id is not None:
             if not caps.supports_pregenerated_id:
@@ -255,6 +287,8 @@ class FaultInjectingStorageBackend:
                 while n > 0 and (chunk := src.read(min(n, 1048576))):
                     out.write(chunk)
                     n -= len(chunk)
+            if self.visible_uncommitted_blob:
+                self.backend.put_file(str(self.partial_upload), uri)
             raise OSError("upload aborted")
 
     def put_file(
@@ -266,10 +300,12 @@ class FaultInjectingStorageBackend:
         packaging: ObjectPackaging = ObjectPackaging.FILE,
     ) -> ObjectRef:
         with self._lock:
-            self._fault(local_path, object_id)
+            self._fault(local_path, object_id, uri)
             if not (self.simulate_duplicate_names or self.simulate_pregenerated_id):
-                return self.backend.put_file(
-                    local_path, uri, object_id=object_id, packaging=packaging
+                return self._response(
+                    self.backend.put_file(
+                        local_path, uri, object_id=object_id, packaging=packaging
+                    )
                 )
             physical = uri + "." + uuid4().hex if self.simulate_duplicate_names else uri
             inner = self.backend.put_file(
@@ -280,7 +316,7 @@ class FaultInjectingStorageBackend:
             )
             public = replace(inner, uri=uri, object_id=object_id or inner.object_id)
             self._aliases[public.object_id] = (public, inner)
-            return public
+            return self._response(public)
 
     def head(self, object_id: str) -> ObjectRef | None:
         self._check()
@@ -344,7 +380,9 @@ class FaultInjectingStorageBackend:
                 return self.put_file(
                     str(tmp), _manifest_uri(prefix, doc), object_id=object_id
                 )
-            self._fault(str(tmp), object_id)
-            return self.backend.commit_manifest(
-                prefix, doc, expected_version=expected_version, object_id=object_id
+            self._fault(str(tmp), object_id, _manifest_uri(prefix, doc))
+            return self._response(
+                self.backend.commit_manifest(
+                    prefix, doc, expected_version=expected_version, object_id=object_id
+                )
             )

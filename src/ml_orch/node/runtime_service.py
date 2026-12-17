@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+import codecs
 import ctypes
 import hashlib
 import json
@@ -13,14 +15,18 @@ import sys
 import tarfile
 import threading
 import time
+from collections.abc import Callable
+from concurrent.futures import Future
 from contextlib import suppress
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
 
 from ml_orch.contracts import Message, canonical_json, truncate_error_signature
+from ml_orch.contracts.compute import GPUInfo
 from ml_orch.contracts.enums import AttemptState as State
 from ml_orch.contracts.enums import (
     IsolationMode,
@@ -34,10 +40,12 @@ from ml_orch.contracts.errors import (
     GenerationConflictError,
     IdempotencyConflictError,
     MlOrchError,
+    PathSecurityError,
     PolicyFrozenError,
     PolicyRevConflictError,
     StorageAuthExpiredError,
     StorageIntegrityError,
+    UnsupportedCapabilityError,
 )
 from ml_orch.contracts.runtime_api import (
     MAX_HTTP_PAYLOAD_BYTES,
@@ -120,6 +128,12 @@ class RingLogBuffer:
             pos = start - first
             raw = bytes(self._data[pos : pos + min(limit, MAX_HTTP_PAYLOAD_BYTES)])
 
+        def boundary(n: int) -> int:
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            decoder.decode(raw[max(0, n - 4) : n], final=False)
+            pending, _ = decoder.getstate()
+            return n - len(pending) or n
+
         def pack(n: int) -> LogsResponse:
             return LogsResponse(
                 self.stream_id,
@@ -131,7 +145,7 @@ class RingLogBuffer:
 
         lo, hi = 0, len(raw)
         try:
-            return pack(hi)
+            return pack(boundary(hi))
         except ValueError:
             pass
         while lo < hi:
@@ -141,7 +155,7 @@ class RingLogBuffer:
                 lo = mid
             except ValueError:
                 hi = mid - 1
-        return pack(lo)
+        return pack(boundary(lo))
 
 
 def _ram() -> int:
@@ -164,6 +178,57 @@ def _signature(exc: Exception) -> str:
     return truncate_error_signature(str(exc), max_bytes=256) or type(exc).__name__
 
 
+T = TypeVar("T")
+
+
+def _boot_id() -> str:
+    with suppress(OSError):
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    return str(round(time.time() - time.monotonic()))
+
+
+def _gpu_probe() -> tuple[GPUInfo, ...]:
+    try:
+        output = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+            timeout=3,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        devices = {}
+        for row in output.splitlines():
+            index, model, free = (v.strip() for v in row.split(","))
+            devices[index] = GPUInfo(index, model, int(free) * 1048576, True)
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if visible is None:
+            return tuple(devices.values())
+        return tuple(
+            devices[i.strip()] for i in visible.split(",") if i.strip() in devices
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ()
+
+
+def _isolation() -> IsolationMode:
+    if sys.platform == "linux":
+        if Path("/sys/fs/cgroup/cgroup.controllers").exists() and os.access(
+            "/sys/fs/cgroup", os.W_OK
+        ):
+            return IsolationMode.CGROUP_V2
+        with suppress(AttributeError, OSError):
+            if ctypes.CDLL(None).prctl(37, ctypes.byref(ctypes.c_int()), 0, 0, 0) == 0:
+                return IsolationMode.SUBREAPER_PGID
+    return IsolationMode.PGID if os.name == "posix" else IsolationMode.NONE
+
+
+class _Detached(Exception):
+    pass
+
+
 class RuntimeService:
     """Own one state directory. close() detaches without stopping the watchdog."""
 
@@ -180,7 +245,13 @@ class RuntimeService:
         storage_drain_timeout_s: int = 30,
         poll_interval_s: float = 0.1,
         supports_self_release: bool = False,
+        gpu_probe: Callable[[], tuple[GPUInfo, ...]] | None = None,
+        isolation_mode: IsolationMode | None = None,
+        on_terminal: Callable[[State], None] | None = None,
+        max_disk_log_bytes: int = 16 * 1048576,
     ):
+        if max_disk_log_bytes <= 0:
+            raise ValueError("max_disk_log_bytes")
         self.root = Path(state_dir).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self._owner = acquire_lock(self.root / "runtime.lock")
@@ -195,6 +266,11 @@ class RuntimeService:
         self.grace = storage_drain_timeout_s
         self.poll = poll_interval_s
         self.release = supports_self_release
+        self.gpu_probe = gpu_probe or _gpu_probe
+        self.isolation = isolation_mode or _isolation()
+        self.on_terminal = on_terminal
+        self.disk_cap = max_disk_log_bytes
+        self.oldest_pending_upload_mono_s: float | None = None
         self._lock = threading.RLock()
         self._closed = threading.Event()
         self._thread: threading.Thread | None = None
@@ -206,11 +282,20 @@ class RuntimeService:
             self.wal = json.loads(self.wal_path.read_bytes())
             self._bind()
             self._tail()
-            if self.state not in TERMINAL:
-                self._start_runner()
+            if self.state not in TERMINAL and self.state != State.UNKNOWN:
+                if self.wal.get("boot_id") != _boot_id():
+                    self._save(
+                        state=State.UNKNOWN,
+                        error="boot_changed",
+                        authorized_deadline_mono_s=0,
+                        hard_deadline_mono_s=0,
+                    )
+                else:
+                    self._start_runner()
 
     def _bind(self) -> None:
         self.body = StartJobBody.from_dict(self.wal["body"])
+        self._attached = time.monotonic()
         self.work = self.root / self.wal["stream"]
         self.work.mkdir(exist_ok=True)
         self.snapshot = self.work / "supervisor_state.json"
@@ -241,8 +326,8 @@ class RuntimeService:
     def healthz(self) -> HealthzResponse:
         shm = Path("/dev/shm")
         return HealthzResponse(
-            (),
-            IsolationMode.PGID if os.name == "posix" else IsolationMode.NONE,
+            self.gpu_probe(),
+            self.isolation,
             TrustLevel.L0,
             self.ready,
             shutil.disk_usage(shm).free if shm.exists() else 0,
@@ -337,6 +422,8 @@ class RuntimeService:
                     expiry=expiry,
                     prefix=prefix.rstrip("/"),
                     launched=False,
+                    launch_token=uuid4().hex,
+                    boot_id=_boot_id(),
                     stop_requested=False,
                     stop_reason=None,
                     kill_deadline_mono_s=None,
@@ -406,6 +493,8 @@ class RuntimeService:
         with self._lock:
             b = request.body
             self._current(b.fence)
+            if self.state == State.UNKNOWN:
+                raise PolicyFrozenError()
             terminal = self.state in TERMINAL
             result = StopJobResponse(
                 b.fence, self.state if terminal else State.DRAINING
@@ -473,7 +562,9 @@ class RuntimeService:
 
         def fetch(ref: ObjectRef, path: Path) -> None:
             if not path.exists() and not self.wal["stop_requested"]:
-                self.proxy.download(DownloadRequest(ref, str(path)))
+                self._transfer(
+                    lambda: self.proxy.download(DownloadRequest(ref, str(path)))
+                )
 
         cwd = root / "code"
         if b.code_ref.packaging == ObjectPackaging.TAR:
@@ -525,6 +616,7 @@ class RuntimeService:
         config = {
             "fence": f.to_dict(),
             "argv": b.spec.entrypoint,
+            "launch_token": self.wal["launch_token"],
             "cwd": str(cwd),
             "env": env,
             "control_path": str(self.wal_path),
@@ -544,7 +636,12 @@ class RuntimeService:
             ):
                 self._save(early_pending=True)
                 return
-            self._save(state=State.STARTING, launched=True)
+            self._save(state=State.STARTING, launched=True, failure_since=None)
+            self._launch()
+
+    def _launch(self) -> None:
+        path = self.work / "config.json"
+        try:
             self._proc = subprocess.Popen(
                 [sys.executable, "-m", "ml_orch.node.job_supervisor", str(path)],
                 stdin=subprocess.DEVNULL,
@@ -552,43 +649,204 @@ class RuntimeService:
                 stderr=subprocess.DEVNULL,
                 start_new_session=os.name == "posix",
             )
+        except (OSError, ValueError) as exc:
+            self._save(prepare_error=_signature(exc))
+            return
+        with suppress(OSError):
             self._save(pid=self._proc.pid)
 
     def _tail(self) -> None:
-        if self.log_path.exists():
-            with self.log_path.open("rb") as source:
+        if self.log_path.exists() and not self.log_path.is_symlink():
+            base = self.wal.get("log_base", 0)
+            with self.log_path.open("r+b") as source:
                 end = source.seek(0, os.SEEK_END)
-                start = max(self.logs.next_offset, end - self.capacity)
+                start = max(
+                    self.logs.next_offset - base,
+                    end - min(self.capacity, self.disk_cap),
+                    0,
+                )
                 source.seek(start)
-                data = source.read(self.capacity)
+                data = source.read(max(0, end - start))
+                if end > self.disk_cap:
+                    source.truncate(0)
+                    with self._lock:
+                        self._save(log_base=base + end)
+                start += base
             if start > self.logs.next_offset:
                 with self.logs._lock:
                     self.logs._data.clear()
                     self.logs.next_offset = start
             self.logs.append(data)
 
-    def _publish(self, kind: ManifestKind, **fields: Any) -> ObjectRef:
+    def _transfer(self, call: Callable[[], T]) -> T:
+        # A blocked client must not own the watchdog or delay service shutdown.
+        result: Future[T] = Future()
+        done = threading.Event()
+        start = time.monotonic()
+        self.oldest_pending_upload_mono_s = start
+
+        def invoke() -> None:
+            try:
+                result.set_result(call())
+            except Exception as exc:  # noqa: BLE001 - propagate to waiting thread
+                result.set_exception(exc)
+            finally:
+                done.set()
+
+        threading.Thread(target=invoke, daemon=True).start()
+        try:
+            while not done.wait(min(0.05, self.poll)):
+                if self._closed.is_set():
+                    raise _Detached()
+                if result.done():
+                    break
+                if (
+                    self.wal.get("stop_reason") == "storage_drain"
+                    and time.monotonic() >= self.wal["kill_deadline_mono_s"]
+                ):
+                    raise TimeoutError("persistence grace expired")
+                with suppress(OSError):
+                    self._tail()
+                if (
+                    time.monotonic() - start >= self.tolerance
+                    and not self.wal["stop_requested"]
+                ):
+                    with self._lock:
+                        self.ready = False
+                        self._drain("storage_drain", self.grace, failure_since=start)
+                        with suppress(OSError):
+                            (self.work / "stop").touch()
+            return result.result()
+        finally:
+            self.oldest_pending_upload_mono_s = None
+
+    def _begin(
+        self,
+        kind: ManifestKind,
+        files: list[tuple[Path, str, ObjectPackaging]],
+        **fields: Any,
+    ) -> None:
+        def allocate() -> list[str | None]:
+            try:
+                supported = self.proxy.capabilities().supports_pregenerated_id
+            except UnsupportedCapabilityError:
+                supported = False
+            if supported:
+                return [self.proxy.pregenerate_id() for _ in range(len(files) + 1)]
+            return [None] * (len(files) + 1)
+
+        ids = self._transfer(allocate)
+        uploads = [
+            UploadRequest(str(path), uri, key, packaging).to_dict()
+            for (path, uri, packaging), key in zip(files, ids)
+        ]
+        with self._lock:
+            self._save(
+                intent={
+                    "kind": kind.value,
+                    "uploads": uploads,
+                    "refs": [],
+                    "fields": fields,
+                    "seq": self.wal["seq"],
+                    "created_at_s": time.time(),
+                    "object_id": ids[-1],
+                }
+            )
+
+    def _publish(self) -> None:
+        intent = self.wal["intent"]
+        kind = ManifestKind(intent["kind"])
+        refs = [ObjectRef.from_dict(r) for r in intent["refs"]]
+        for data in intent["uploads"][len(refs) :]:
+            request = UploadRequest.from_dict(data)
+            try:
+                response = self._transfer(partial(self.proxy.upload, request))
+            except StorageIntegrityError as exc:
+                if kind == ManifestKind.CHECKPOINT and str(exc).startswith(
+                    "local mutation:"
+                ):
+                    with self._lock:
+                        self._save(
+                            intent=None,
+                            rejected_checkpoints=[
+                                *self.wal.get("rejected_checkpoints", []),
+                                Path(request.local_path).name,
+                            ],
+                        )
+                    return
+                raise
+            refs.append(response.ref)
+            intent = dict(intent, refs=[r.to_dict() for r in refs])
+            with self._lock:
+                self._save(intent=intent)
         f = self.body.fence
+        fields = intent["fields"].copy()
+        if kind == ManifestKind.CHECKPOINT:
+            fields["checkpoint_ref"] = refs[0]
+        else:
+            fields["artifacts"] = tuple(refs)
+            anchor = self.wal.get("anchor")
+            fields["resume_anchor"] = (
+                ObjectRef.from_dict(anchor) if anchor else self.body.resume_from
+            )
         doc = ManifestDocument(
             self.body.track_id,
             f.attempt_id,
             f.generation,
             f.lease_id,
-            self.wal["seq"],
+            intent["seq"],
             kind,
             self.body.spec.compute_spec_sha256(),
-            time.time(),
+            intent["created_at_s"],
             **fields,
         )
-        return self.proxy.commit_manifest(
-            CommitManifestRequest(self.prefix, doc)
+        commit = CommitManifestRequest(self.prefix, doc, object_id=intent["object_id"])
+        manifest = self._transfer(
+            lambda: self.proxy.commit_manifest(commit)
         ).manifest_ref
+        with self._lock:
+            self.ready = True
+            changes = {
+                "intent": None,
+                "seq": doc.seq + 1,
+                "failure_since": None,
+                "error": doc.error_signature,
+                "manifest_id": manifest.object_id,
+                "manifest_hash": manifest.sha256,
+            }
+            if kind == ManifestKind.CHECKPOINT:
+                name = Path(intent["uploads"][0]["local_path"]).name
+                self._save(
+                    **changes,
+                    committed=[*self.wal["committed"], name],
+                    committed_at=time.monotonic(),
+                    anchor=refs[0].to_dict(),
+                )
+                return
+            state = State(kind.value.removeprefix("TERMINAL_"))
+            self._save(
+                **changes,
+                state=state,
+                exit_code=doc.exit_code,
+                exit_signal=doc.exit_signal,
+                early=doc.stopped_before_launch,
+            )
+        if self.release and self.on_terminal:
+            self.on_terminal(state)
 
     def _storage_error(self, exc: Exception) -> None:
         with self._lock:
             self.ready = False
             now = time.monotonic()
             since = self.wal.get("failure_since") or now
+            if (
+                self.wal.get("stop_reason") == "storage_drain"
+                and now >= self.wal["kill_deadline_mono_s"]
+            ):
+                # An ambiguous commit cannot be superseded with a different
+                # manifest at this sequence. Preserve its intent for reconciliation.
+                self._save(state=State.UNKNOWN, error=_signature(exc))
+                return
             if (
                 isinstance(exc, StorageAuthExpiredError)
                 or now - since >= self.tolerance
@@ -599,48 +857,31 @@ class RuntimeService:
                     error=_signature(exc),
                     failure_since=since,
                 )
+                with suppress(OSError):
+                    (self.work / "stop").touch()
             else:
                 self._save(error=_signature(exc), failure_since=since)
 
     def _checkpoints(self) -> None:
-        for path in sorted(
-            (self.work / "ckpt").iterdir(), key=lambda p: p.lstat().st_mtime_ns
-        ):
-            rejected = self.wal.get("rejected_checkpoints", [])
-            if path.name in self.wal["committed"] or path.name in rejected:
+        candidates = []
+        for path in (self.work / "ckpt").iterdir():
+            with suppress(FileNotFoundError):
+                candidates.append((path.lstat().st_mtime_ns, path))
+        for _, path in sorted(candidates):
+            if path.name in self.wal["committed"] or path.name in self.wal.get(
+                "rejected_checkpoints", []
+            ):
                 continue
             try:
                 validate_checkpoint_path(path)
-            except ValueError:
+            except (ValueError, PathSecurityError, FileNotFoundError):
                 continue
             packaging = ObjectPackaging.TAR if path.is_dir() else ObjectPackaging.FILE
             uri = f"{self.prefix}/checkpoints/{path.name}"
-            try:
-                ref = self.proxy.upload(
-                    UploadRequest(str(path), uri, packaging=packaging)
-                ).ref
-            except StorageIntegrityError:
-                # Published versions are immutable. A later scan (including
-                # after restart) must never bless a different copy of this name.
-                with self._lock:
-                    self._save(rejected_checkpoints=[*rejected, path.name])
-                raise
-            manifest = self._publish(ManifestKind.CHECKPOINT, checkpoint_ref=ref)
-            with self._lock:
-                self.ready = True
-                self._save(
-                    committed=[*self.wal["committed"], path.name],
-                    committed_at=time.monotonic(),
-                    anchor=ref.to_dict(),
-                    seq=self.wal["seq"] + 1,
-                    manifest_id=manifest.object_id,
-                    manifest_hash=manifest.sha256,
-                    failure_since=None,
-                    error=None,
-                )
+            self._begin(ManifestKind.CHECKPOINT, [(path, uri, packaging)])
+            self._publish()
 
     def _observe(self) -> None:
-        self._tail()
         with suppress(OSError, ValueError):
             report = ProgressReport.from_json(
                 (self.work / "progress.json").read_bytes()
@@ -648,27 +889,33 @@ class RuntimeService:
             with self._lock:
                 if report.global_step != self.wal.get("step"):
                     self._save(step=report.global_step)
-        try:
-            self._checkpoints()
-        except (OSError, MlOrchError, ValueError) as exc:
-            self._storage_error(exc)
+        self._checkpoints()
 
-    def _artifacts(self) -> tuple[ObjectRef, ...]:
+    def _artifacts(self) -> list[tuple[Path, str, ObjectPackaging]]:
         out = self.work / "out"
         result = out / "result.json"
-        if not result.is_file() or result.is_symlink():
-            raise StorageIntegrityError("missing_result")
+        if not result.is_file() or result.is_symlink() or out.is_symlink():
+            raise ValueError("missing_result")
         report = WorkloadResult.from_json(result.read_bytes())
-        refs = []
+        files = []
         for name in dict.fromkeys(("result.json", *report.artifacts)):
             path = out / name
-            if not path.resolve().is_relative_to(out) or path.is_symlink():
-                raise StorageIntegrityError("artifact outside output")
+            if (
+                path.resolve() != path
+                or not path.is_relative_to(out)
+                or not path.is_file()
+                or Path(name).is_absolute()
+                or ".." in Path(name).parts
+            ):
+                raise ValueError("invalid or missing artifact")
+            relative = path.relative_to(out).as_posix()
             uri = (
-                f"{self.prefix}/artifacts/{path.resolve().relative_to(out).as_posix()}"
+                f"{self.prefix}/result.json"
+                if relative == "result.json"
+                else f"{self.prefix}/artifacts/{relative}"
             )
-            refs.append(self.proxy.upload(UploadRequest(str(path), uri)).ref)
-        return tuple(refs)
+            files.append((path, uri, ObjectPackaging.FILE))
+        return files
 
     def _finish(
         self,
@@ -680,114 +927,148 @@ class RuntimeService:
         error: str | None = None,
         reason: str | None = None,
     ) -> None:
-        artifacts: tuple[ObjectRef, ...] = ()
+        files = []
         if state == State.SUCCEEDED:
             try:
-                artifacts = self._artifacts()
-            except (ValueError, OSError, MlOrchError) as exc:
+                files = self._artifacts()
+            except (ValueError, PathSecurityError, FileNotFoundError) as exc:
                 state, error = State.FAILED, _signature(exc)
-        anchor = self.wal.get("anchor")
-        try:
-            manifest = self._publish(
-                ManifestKind["TERMINAL_" + state.value],
-                exit_code=code,
-                exit_signal=signal,
-                stopped_before_launch=early,
-                artifacts=artifacts,
-                error_signature=error,
-                stop_reason=(reason or self.wal["stop_reason"])
-                if state != State.SUCCEEDED
-                else None,
-                resume_anchor=ObjectRef.from_dict(anchor)
-                if anchor
-                else self.body.resume_from,
-            )
-        except (MlOrchError, OSError, ValueError) as exc:
-            self._storage_error(exc)
-            return
-        with self._lock:
-            self.ready = True
-            self._save(
-                state=state,
-                exit_code=code,
-                exit_signal=signal,
-                early=early,
-                error=error,
-                manifest_id=manifest.object_id,
-                manifest_hash=manifest.sha256,
-            )
+        self._begin(
+            ManifestKind["TERMINAL_" + state.value],
+            files,
+            exit_code=code,
+            exit_signal=signal,
+            stopped_before_launch=early,
+            error_signature=error,
+            stop_reason=(reason or self.wal["stop_reason"])
+            if state != State.SUCCEEDED
+            else None,
+        )
+        self._publish()
 
     def _alive(self) -> bool:
-        if self._proc is not None:
-            return self._proc.poll() is None
+        if self._proc is not None and self._proc.poll() is None:
+            return True
         try:
             with acquire_lock(self.lock_path):
                 return False
         except OSError:
             return True
 
-    def _run(self) -> None:
+    def _recover_launch(self) -> None:
+        # A delayed original supervisor can still race this reissue. Both must
+        # take the same lock and consume the same single-use durable claim.
         try:
-            if (
-                not self.wal["launched"]
-                and not self.wal.get("early_pending")
-                and not self.wal.get("prepare_error")
-            ):
-                self._prepare()
-        except (OSError, ValueError, MlOrchError, tarfile.TarError) as exc:
-            if isinstance(exc, StorageAuthExpiredError):
-                self._storage_error(exc)
-            with self._lock:
-                self._save(prepare_error=_signature(exc))
-        missing_since = time.monotonic()
-        while not self._closed.is_set():
-            if self.wal.get("early_pending") or self.wal.get("prepare_error"):
-                if self.wal.get("early_pending") or self.wal["stop_requested"]:
-                    self._finish(State.STOPPED, early=True)
-                else:
-                    self._finish(State.FAILED, error=self.wal["prepare_error"])
-            else:
-                # Probing the job lock before a recovering watchdog acquires
-                # it can itself cause the non-blocking launch to fail.
-                pending = (
-                    self._proc is None
-                    and not self.snapshot.exists()
-                    and time.monotonic() - missing_since < 2
-                )
-                alive = pending or self._alive()
-                snap = self._read_snapshot()
-                if snap and snap.state in TERMINAL:
-                    if self._proc:
-                        self._proc.wait()
-                    self._observe()
-                    self._finish(
-                        snap.state,
-                        code=snap.exit_code,
-                        signal=snap.exit_signal,
-                        early=snap.stopped_before_launch,
-                        error=snap.error_signature,
-                        reason=snap.stop_reason,
-                    )
-                elif not alive and (snap or time.monotonic() - missing_since > 2):
-                    with self._lock:
-                        self._save(state=State.UNKNOWN, error="missing_exit_evidence")
+            lock = acquire_lock(self.lock_path)
+        except OSError:
+            return
+        with self._lock:
+            with lock:
+                if self.snapshot.exists():
                     return
-                elif snap:
-                    with self._lock:
-                        if (
-                            snap.state == State.DRAINING
-                            and not self.wal["stop_requested"]
-                        ):
-                            self._drain(
-                                snap.stop_reason or "authorization_expired",
-                                self.wal["hard_deadline_mono_s"],
-                            )
-                        elif (
-                            self.state == State.STARTING and snap.state == State.RUNNING
-                        ):
-                            self._save(state=State.RUNNING)
-                    self._observe()
-            if self.state in TERMINAL or threading.current_thread() is not self._thread:
+                if (
+                    self.work / "launch_claim.json"
+                ).exists() or self.state == State.RUNNING:
+                    self._save(state=State.UNKNOWN, error="missing_exit_evidence")
+                    return
+                if (
+                    self.wal["stop_requested"]
+                    or time.monotonic() >= self.wal["authorized_deadline_mono_s"]
+                ):
+                    self._save(early_pending=True, stop_requested=True)
+                    return
+            self._launch()
+
+    def _step(self) -> None:
+        intent = self.wal.get("intent")
+        with suppress(OSError):
+            self._tail()
+        if intent:
+            self._publish()
+            return
+        if self.wal.get("artifact_error"):
+            self._finish(State.FAILED, code=0, error=self.wal["artifact_error"])
+            return
+        if self.wal.get("prepare_error"):
+            self._finish(State.FAILED, error=self.wal["prepare_error"])
+            return
+        if self.wal.get("early_pending"):
+            self._finish(State.STOPPED, early=True)
+            return
+        if not self.wal["launched"]:
+            try:
+                self._prepare()
+            except (ValueError, PathSecurityError, tarfile.TarError) as exc:
+                with self._lock:
+                    if not self.wal["launched"]:
+                        self._save(prepare_error=_signature(exc))
+            return
+        if (
+            self._proc is None
+            and self.wal.get("pid")
+            and not self.snapshot.exists()
+            and time.monotonic() - self._attached < 1
+        ):
+            return
+        alive = self._alive()
+        snap = self._read_snapshot()
+        if snap and snap.state in TERMINAL:
+            if self._proc:
+                self._proc.wait()
+            with suppress(OSError):
+                self._tail()
+            self._observe()
+            self._finish(
+                snap.state,
+                code=snap.exit_code,
+                signal=snap.exit_signal,
+                early=snap.stopped_before_launch,
+                error=snap.error_signature,
+                reason=snap.stop_reason,
+            )
+        elif not alive:
+            if snap:
+                with self._lock:
+                    self._save(state=State.UNKNOWN, error="missing_exit_evidence")
+            else:
+                self._recover_launch()
+        elif snap:
+            with self._lock:
+                if snap.state == State.DRAINING and not self.wal["stop_requested"]:
+                    self._drain(
+                        snap.stop_reason or "authorization_expired",
+                        self.wal["hard_deadline_mono_s"],
+                    )
+                elif self.state == State.STARTING and snap.state == State.RUNNING:
+                    self._save(
+                        state=State.RUNNING,
+                        pid=self.wal.get("pid", snap.supervisor_pid),
+                    )
+            self._observe()
+
+    def _run(self) -> None:
+        while not self._closed.is_set() and self._thread is threading.current_thread():
+            try:
+                self._step()
+            except _Detached:
+                return
+            except (OSError, MlOrchError, ValueError) as exc:
+                with self._lock:
+                    if self.state in TERMINAL:
+                        return
+                    pending = self.wal.get("intent")
+                    if (
+                        pending
+                        and pending["kind"] == ManifestKind.TERMINAL_SUCCEEDED
+                        and len(pending["refs"]) < len(pending["uploads"])
+                        and isinstance(
+                            exc, (ValueError, PathSecurityError, FileNotFoundError)
+                        )
+                    ):
+                        self._save(intent=None, artifact_error=_signature(exc))
+                    else:
+                        self._storage_error(exc)
+            if self.state in TERMINAL or self.state == State.UNKNOWN:
                 return
             self._closed.wait(self.poll)
 
@@ -862,3 +1143,60 @@ class RuntimeService:
             do_GET = do_POST = do_PATCH = _handle
 
         return ThreadingHTTPServer((host, port), Handler)
+
+
+def main() -> None:
+    from ml_orch.contracts.storage import StorageProxyPolicy
+    from ml_orch.providers.storage.local_dir import LocalDirBackend
+
+    from .storage_proxy import StorageProxyCore, UnixSocketStorageProxyClient
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default=os.getenv("ML_ORCH_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=os.getenv("ML_ORCH_PORT", "8080"))
+    parser.add_argument(
+        "--state-dir", type=Path, default=os.getenv("ML_ORCH_STATE_DIR", ".node")
+    )
+    parser.add_argument(
+        "--storage-root",
+        type=Path,
+        default=os.getenv("ML_ORCH_STORAGE_ROOT", ".objects"),
+    )
+    parser.add_argument("--socket", "--uds", default=os.getenv("ML_ORCH_SOCKET"))
+    args = parser.parse_args()
+    if args.socket:
+        service = RuntimeService(
+            args.state_dir, UnixSocketStorageProxyClient(args.socket)
+        )
+    else:
+        backend = LocalDirBackend(args.storage_root)
+
+        class LocalService(RuntimeService):
+            def _bind(self) -> None:
+                super()._bind()
+                self.proxy = StorageProxyCore(
+                    backend,
+                    StorageProxyPolicy(
+                        "local_dir",
+                        self.body.fence.attempt_id,
+                        (str(self.work),),
+                        self.prefix,
+                        ("inputs", "tracks"),
+                    ),
+                )
+
+        # Before the first attempt there is no active write prefix.
+        initial = StorageProxyPolicy(
+            "local_dir", "idle", (str(args.state_dir.resolve()),), "idle"
+        )
+        service = LocalService(args.state_dir, StorageProxyCore(backend, initial))
+    try:
+        with service.http_server(args.host, args.port) as server:
+            print(f"Listening on {args.host}:{server.server_port}", flush=True)
+            server.serve_forever()
+    finally:
+        service.close()
+
+
+if __name__ == "__main__":
+    main()

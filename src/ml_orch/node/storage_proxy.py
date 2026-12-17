@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -16,7 +17,6 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import replace
 from pathlib import Path, PureWindowsPath
 from typing import Any, TypeVar
 from urllib.parse import unquote
@@ -76,15 +76,37 @@ def _tree(root: Path) -> dict[Path, FileMutationFence | None]:
 
 
 def _open(path: Path) -> int:
-    if not stat.S_ISREG(path.lstat().st_mode):
+    named = path.lstat()
+    if not stat.S_ISREG(named.st_mode):
         raise PathSecurityError("regular file required")
-    return os.open(
-        path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    )
+    if sys.platform == "win32":
+        fd = os.open(path, os.O_RDONLY | os.O_BINARY)
+    else:
+        flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+        parent = os.open(path.anchor, flags)
+        try:
+            for component in path.parts[1:-1]:
+                child = os.open(component, flags, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            fd = os.open(
+                path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent
+            )
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise PathSecurityError("unsafe component") from exc
+            raise
+        finally:
+            os.close(parent)
+    if not os.path.samestat(named, os.fstat(fd)):
+        os.close(fd)
+        raise StorageIntegrityError("local mutation: replaced")
+    return fd
 
 
 def _pack(root: Path, target: Path) -> Callable[[], None]:
-    validate_checkpoint_path(root)
+    if root.name.startswith("ckpt.") or root.parent.name == "ckpt":
+        validate_checkpoint_path(root)
     files = _tree(root)
 
     def verify() -> None:
@@ -208,7 +230,11 @@ class StorageProxyCore:
             resolved = path.resolve(strict=False)
         except (RuntimeError, OSError) as exc:
             raise PathSecurityError("invalid local path") from exc
-        if path.is_symlink() or not any(resolved.is_relative_to(r) for r in self.roots):
+        if (
+            path.absolute() != resolved
+            or path.is_symlink()
+            or not any(resolved.is_relative_to(r) for r in self.roots)
+        ):
             raise PathSecurityError("local path denied")
         return resolved
 
@@ -219,35 +245,42 @@ class StorageProxyCore:
 
     def _upload(self, r: UploadRequest) -> UploadResponse:
         path = self._local(r.local_path)
-        with tempfile.TemporaryDirectory(dir=self.scratch) as folder:
-            if r.packaging == ObjectPackaging.TAR:
+        if r.packaging == ObjectPackaging.TAR:
+            if "/checkpoints/" in r.uri:
+                validate_checkpoint_path(path)
+            with tempfile.TemporaryDirectory(dir=self.scratch) as folder:
                 tmp = Path(folder) / "archive.tar"
-                verify = _pack(path, tmp)
+                try:
+                    verify = _pack(path, tmp)
+                except StorageIntegrityError as exc:
+                    raise StorageIntegrityError("local mutation: directory") from exc
                 return self._put(r, tmp, _hash(tmp), verify)
-            tmp = Path(folder) / "data"
-            with os.fdopen(_open(path), "rb") as src:
-                fd = src.fileno()
-                fence = FileMutationFence.capture_fd(fd)
-                # Windows lstat and fstat can disagree on ctime.
-                named = FileMutationFence.capture(path)
-                if named.inode != fence.inode:
-                    raise StorageIntegrityError("source replaced")
+        with os.fdopen(_open(path), "rb") as src:
+            fd = src.fileno()
+            fence = FileMutationFence.capture_fd(fd)
+            named = FileMutationFence.capture(path)
 
-                def check() -> None:
-                    fence.assert_unchanged_fd(fd)
-                    named.assert_unchanged(path)
+            def check() -> None:
+                fence.assert_unchanged_fd(fd)
+                named.assert_unchanged(path)
+                if not os.path.samestat(path.lstat(), os.fstat(fd)):
+                    raise StorageIntegrityError("local mutation: replaced")
 
-                digest = hashlib.sha256()
-                with tmp.open("wb") as out:
-                    while chunk := src.read(1048576):
-                        digest.update(chunk)
-                        out.write(chunk)
+            digest = hashlib.sha256()
+            while chunk := src.read(1048576):
+                digest.update(chunk)
+            try:
                 check()
-                return self._put(r, tmp, digest.hexdigest(), check)
+            except (StorageIntegrityError, FileNotFoundError) as exc:
+                raise StorageIntegrityError("local mutation: file") from exc
+            # Path-only backends can reopen the pinned descriptor on Linux.
+            source = Path(f"/proc/self/fd/{fd}") if sys.platform == "linux" else path
+            return self._put(r, source, digest.hexdigest(), check)
 
     def _put(
         self, r: UploadRequest, tmp: Path, digest: str, check: Callable[[], None]
     ) -> UploadResponse:
+        size = tmp.stat().st_size
         created = True
         try:
             ref = self.backend.put_file(
@@ -257,6 +290,9 @@ class StorageProxyCore:
             if (
                 not r.object_id
                 or not (existing := self.backend.head(r.object_id))
+                or existing.object_id != r.object_id
+                or existing.backend != self.policy.backend_name
+                or existing.size != size
                 or existing.sha256 != digest
                 or existing.uri != r.uri
                 or existing.packaging != r.packaging
@@ -265,10 +301,16 @@ class StorageProxyCore:
             created = False
             ref = existing
         try:
-            check()
+            try:
+                check()
+            except (StorageIntegrityError, FileNotFoundError) as exc:
+                raise StorageIntegrityError("local mutation: source changed") from exc
             if (
-                ref.sha256 != digest
-                or ref.size != tmp.stat().st_size
+                ref.backend != self.policy.backend_name
+                or (r.object_id is not None and ref.object_id != r.object_id)
+                or ref.packaging != r.packaging
+                or ref.sha256 != digest
+                or ref.size != size
                 or ref.uri != r.uri
             ):
                 raise StorageIntegrityError()
@@ -277,7 +319,7 @@ class StorageProxyCore:
                 with suppress(OSError, MlOrchError):
                     self.backend.delete(ref)
             raise
-        return UploadResponse(replace(ref, packaging=r.packaging))
+        return UploadResponse(ref)
 
     def download(self, request: DownloadRequest) -> DownloadResponse:
         return self._call(lambda: self._download(request))
@@ -318,7 +360,10 @@ class StorageProxyCore:
             raise PathSecurityError("manifest denied")
 
         def commit() -> CommitManifestResponse:
-            digest = hashlib.sha256(r.doc.to_json()).hexdigest()
+            raw = r.doc.to_json()
+            digest = hashlib.sha256(raw).hexdigest()
+            stem = f"{r.prefix.rstrip('/')}/manifest.{r.doc.attempt_id}.{r.doc.seq}."
+
             try:
                 ref = self.backend.commit_manifest(
                     r.prefix,
@@ -331,7 +376,14 @@ class StorageProxyCore:
                     not r.object_id
                     or not (existing := self.backend.head(r.object_id))
                     or existing.sha256 != digest
+                    or existing.object_id != r.object_id
+                    or existing.backend != self.policy.backend_name
+                    or existing.size != len(raw)
+                    or existing.packaging != ObjectPackaging.FILE
                     or not _within(existing.uri, r.prefix)
+                    or not existing.uri.startswith(stem)
+                    or not existing.uri.endswith(".json")
+                    or "/" in existing.uri[len(stem) :]
                 ):
                     raise
                 ref = existing
@@ -368,7 +420,7 @@ def _receive(sock: socket.socket) -> dict[str, Any]:
         while len(data) < n:
             chunk = sock.recv(n - len(data))
             if not chunk:
-                raise ValueError("short frame")
+                raise ConnectionError("short frame")
             data.extend(chunk)
         return bytes(data)
 
@@ -431,12 +483,30 @@ class UnixSocketStorageProxyServer:
                     TypeError,
                     tarfile.TarError,
                 ) as exc:
-                    _send(self.request, {"failure": str(exc)[:1024]})
+                    with suppress(OSError):
+                        _send(
+                            self.request,
+                            {
+                                "failure": str(exc)[:1024],
+                                "os_error": isinstance(exc, OSError),
+                                "errno": getattr(exc, "errno", None),
+                            },
+                        )
 
         if sys.platform == "win32":
             raise NotImplementedError("Unix sockets require POSIX")
         server_type = socketserver.ThreadingUnixStreamServer
+        if self.path.is_socket():
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.2)
+                try:
+                    probe.connect(str(path))
+                except ConnectionRefusedError:
+                    self.path.unlink()
+                else:
+                    raise OSError(errno.EADDRINUSE, "socket already active")
         self.server = server_type(str(path), Handler)
+        self.server.daemon_threads = True
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
 
     def serve_forever(self) -> None:
@@ -456,20 +526,24 @@ class UnixSocketStorageProxyServer:
 
 
 class UnixSocketStorageProxyClient:
-    def __init__(self, path: Path | str):
+    def __init__(self, path: Path | str, timeout_s: float = 30.0):
+        self.timeout_s = timeout_s
         self.path = str(path)
 
     def _rpc(self, op: str, request: Message | None = None) -> Any:
         if sys.platform == "win32":
             raise NotImplementedError("Unix sockets require POSIX")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(self.timeout_s)
             sock.connect(self.path)
             _send(sock, {"op": op, "body": request.to_dict() if request else {}})
             response = _receive(sock)
         if "error" in response:
             raise ErrorResponse.from_dict(response["error"]).to_error()
         if "failure" in response:
-            raise OSError(response["failure"])
+            if response["os_error"]:
+                raise OSError(response["errno"], response["failure"])
+            raise ValueError(response["failure"])
         return response["result"]
 
     def capabilities(self) -> StorageCapabilities:
