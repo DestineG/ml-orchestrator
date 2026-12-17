@@ -10,10 +10,24 @@ from test_control import Rig
 from test_control import rig as rig  # noqa: PLC0414
 from test_relay import warm as warm  # noqa: PLC0414
 
-from ml_orch.contracts.enums import AttemptState, ManifestKind
-from ml_orch.contracts.errors import HardwareIncompatibleError, IdempotencyConflictError
+from ml_orch.contracts.compute import AllocationCapabilities, NodeBootstrapConfig
+from ml_orch.contracts.enums import AttemptState, LeaseState, ManifestKind
+from ml_orch.contracts.errors import (
+    HardwareIncompatibleError,
+    IdempotencyConflictError,
+    PolicyFrozenError,
+    StorageConflictError,
+    StorageIntegrityError,
+    TargetUnavailableError,
+)
 from ml_orch.contracts.spec_policy import TrackState
-from ml_orch.contracts.storage import ManifestDocument, ObjectRef, StorageBackend
+from ml_orch.contracts.storage import (
+    DownloadRequest,
+    ManifestDocument,
+    ObjectRef,
+    StorageBackend,
+    StorageProxyPolicy,
+)
 from ml_orch.contracts.workload import WorkloadResult
 from ml_orch.core import (
     ArtifactBinding,
@@ -31,6 +45,8 @@ from ml_orch.core import (
     WorkflowSpec,
     WorkflowStatus,
 )
+from ml_orch.core.workflow import _select
+from ml_orch.node.storage_proxy import StorageProxyCore
 from ml_orch.providers.compute import MockComputeProvider
 from ml_orch.providers.storage.local_dir import (
     FaultInjectingStorageBackend,
@@ -322,7 +338,22 @@ def test_diamond_relay_and_zero_copy(warm: Rig) -> None:
     key = engine.submit_workflow(WorkflowSpec((d, a, b, c))).workflow_id
     wf = engine.tick_workflow(key)
     source = finish(service, wf.nodes["root"])
-    wf = engine.tick_workflow(key)
+    reader = WorkflowEngine(service)
+    download = left.get_file
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def read_during_bridge(ref: ObjectRef, path: str) -> None:
+            assert (
+                pool.submit(reader.get_workflow_state, key)
+                .result(timeout=3)
+                .workflow_id
+                == key
+            )
+            download(ref, path)
+
+        with patch.object(left, "get_file", side_effect=read_during_bridge) as reads:
+            wf = engine.tick_workflow(key)
+            assert reads.called
     assert wf.nodes["left"].status is wf.nodes["right"].status is NodeStatus.RUNNING
     t, _, parent = service.store.current(wf.nodes["left"].track_id or "")
     assert t.dataset_refs == (source,)
@@ -332,6 +363,21 @@ def test_diamond_relay_and_zero_copy(warm: Rig) -> None:
         and copied != source
         and right.head(copied.object_id) == copied
     )
+    work = warm.path / "proxy"
+    work.mkdir()
+    proxy = StorageProxyCore(
+        right,
+        StorageProxyPolicy(
+            right.capabilities().backend_name,
+            "child",
+            (str(work),),
+            "tracks",
+            ("inputs", "tracks"),
+        ),
+    )
+    assert copied.uri.startswith("inputs/workflow/bridges/")
+    proxy.download(DownloadRequest(copied, str(work / "model")))
+    assert (work / "model").read_bytes() == b"root"
     weights = finish(service, wf.nodes["left"])
     data = finish(service, wf.nodes["right"])
     engine = WorkflowEngine(service)
@@ -490,3 +536,261 @@ def test_missing_or_mismatched_binding(rig: Rig, binding: ArtifactBinding) -> No
     rig.service.reconcile_track(track.track_id)
     assert engine.tick_workflow(key).nodes["child"].status is NodeStatus.FAILED
     assert len(rig.provider.acquire_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "fallback,include_parent", [(False, False), (True, True), (False, True)]
+)
+def test_relay_candidate_order(warm: Rig, fallback: bool, include_parent: bool) -> None:
+    service, _, _ = setup_targets(warm)
+    engine = WorkflowEngine(service)
+    a = replace(root(warm), target_id="a")
+    b = replace(
+        a,
+        node_id="b",
+        depends_on=("root",),
+        relay_after="root",
+        allow_cold_fallback=fallback,
+        target_id="b",
+        candidate_targets=("a",) if include_parent else (),
+    )
+    with pytest.raises(ValueError, match="strict relay requires"):
+        engine.submit_workflow(
+            WorkflowSpec(
+                (
+                    a,
+                    replace(
+                        b,
+                        allow_cold_fallback=False,
+                        policy=replace(b.policy, allow_warm_reuse=False),
+                    ),
+                )
+            )
+        )
+    key = engine.submit_workflow(WorkflowSpec((a, b))).workflow_id
+    finish(service, engine.tick_workflow(key).nodes["root"])
+    child = engine.tick_workflow(key).nodes["b"]
+    if include_parent:
+        assert child.target_id == "a" and child.status is NodeStatus.RUNNING
+    else:
+        assert child.status is NodeStatus.FAILED
+    assert len(service.list_leases()) == 1
+
+
+def test_acquire_rejection_fails_over(rig: Rig) -> None:
+    service, _, _ = setup_targets(rig)
+    engine = WorkflowEngine(service)
+    node = replace(root(rig), candidate_targets=("a", "b"))
+    key = engine.submit_workflow(WorkflowSpec((node,))).workflow_id
+    with patch.object(rig.provider, "acquire", side_effect=HardwareIncompatibleError()):
+        state = engine.tick_workflow(key).nodes["root"]
+    assert state.target_id == "b" and state.rejected_targets == ("a",)
+    (lease,) = service.list_leases("a")
+    assert lease.state is LeaseState.RELEASED and lease.descriptor is None
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_conflict_after_bridge_commit(rig: Rig, corrupt: bool) -> None:
+    service, left, right = setup_targets(rig, preallocate=True)
+    engine = WorkflowEngine(service)
+    source = put(left, rig.path / "source", "tracks/source", b"source")
+    src, dst = service.resolve("a"), service.resolve("b")
+    right.timeout_after_commit = True
+    with pytest.raises(TimeoutError):
+        engine._bridge(src, dst, source)
+    right.timeout_after_commit = False
+    receipt = next(
+        iter(WorkflowJournal.from_json(engine.path.read_bytes()).bridges.values())
+    )
+    assert receipt.object_id
+    ref = right.head(receipt.object_id)
+    assert ref
+    if corrupt:
+        ref = replace(ref, sha256="0" * 64)
+    with (
+        patch.object(right, "head", side_effect=[None, ref, ref]),
+        patch.object(right, "put_file", side_effect=StorageConflictError()),
+    ):
+        if corrupt:
+            with pytest.raises(StorageIntegrityError):
+                engine._bridge(src, dst, source)
+        else:
+            assert engine._bridge(src, dst, source) == ref
+
+
+def test_exact_artifact_name(rig: Rig) -> None:
+    prefix = "tracks/t/attempts/a/"
+    top, nested, report = (
+        rig.storage.add(prefix + name, b"x")
+        for name in ("artifacts/model", "artifacts/sub/model", "result.json")
+    )
+    state = NodeState(
+        "p", track_id="t", attempt_id="a", artifacts=(nested, top, report)
+    )
+    for name, ref in (("model", top), ("sub/model", nested), ("result.json", report)):
+        assert _select(state, ArtifactBinding("p", artifact_name=name)) == ref
+    with pytest.raises(StorageIntegrityError):
+        _select(
+            replace(state, artifacts=(nested,)),
+            ArtifactBinding("p", artifact_name="model"),
+        )
+
+
+def test_stop_unsent_and_terminal_replay(rig: Rig) -> None:
+    engine = WorkflowEngine(rig.service)
+    key = engine.submit_workflow(WorkflowSpec((root(rig),))).workflow_id
+    with (
+        patch.object(rig.service, "_launch", side_effect=RuntimeError("crash")),
+        pytest.raises(RuntimeError),
+    ):
+        engine.tick_workflow(key)
+    stopped = engine.stop_workflow(key)
+    assert stopped.status is WorkflowStatus.STOPPED
+    _, a, lease = rig.service.store.current(stopped.nodes["root"].track_id or "")
+    assert lease.state is LeaseState.RELEASED and not lease.acquire_sent
+    assert (
+        a.state is AttemptState.STOPPED
+        and a.detached
+        and not rig.provider.acquire_calls
+    )
+    assert engine.stop_workflow(key) == stopped
+
+
+@pytest.mark.parametrize("absent", [False, True])
+def test_stop_uncertain_allocation(rig: Rig, absent: bool) -> None:
+    caps = replace(
+        rig.provider.capabilities(),
+        allocation=AllocationCapabilities(True, True, True, True),
+    )
+    rig.provider = MockComputeProvider(
+        caps,
+        drop_next_acquire_response=True,
+        connect_url_factory=rig.provider.connect_url_factory,
+    )
+    rig.service = rig.reload()
+    engine = WorkflowEngine(rig.service)
+    key = engine.submit_workflow(WorkflowSpec((root(rig),))).workflow_id
+    engine.tick_workflow(key)
+    if absent:
+        rig.provider.preempt_lease(rig.provider.list()[0].lease_id)
+    assert engine.stop_workflow(key).status is WorkflowStatus.STOPPED
+    assert len(rig.provider.acquire_calls) == 1 and not rig.starts
+    assert rig.service.list_leases()[0].state is LeaseState.RELEASED
+
+
+def test_stop_retries_start_and_isolates_siblings(rig: Rig) -> None:
+    engine = WorkflowEngine(rig.service)
+    a = replace(root(rig), policy=replace(rig.policy, max_cu=2))
+    key = engine.submit_workflow(WorkflowSpec((a, replace(a, node_id="b")))).workflow_id
+    wf = engine.tick_workflow(key)
+    store = rig.service.store
+    _, attempt, lease = store.current(wf.nodes["b"].track_id or "")
+    store.save(
+        attempt=replace(attempt, start_accepted=False, state=AttemptState.UNKNOWN),
+        lease=lease.transition(LeaseState.UNKNOWN),
+    )
+    stop = rig.service.stop_experiment
+
+    def flaky(track_id: str) -> TrackState:
+        if track_id == wf.nodes["root"].track_id:
+            raise PolicyFrozenError()
+        return stop(track_id)
+
+    with patch.object(rig.service, "stop_experiment", side_effect=flaky):
+        engine.stop_workflow(key)
+    assert (
+        store.state(wf.nodes["b"].track_id or "").attempt_state is AttemptState.DRAINING
+    )
+    assert rig.stops
+
+
+@pytest.mark.parametrize("stop", [True, False])
+def test_resumed_track_is_fenced(rig: Rig, stop: bool) -> None:
+    service = rig.service
+    engine = WorkflowEngine(service)
+    key = engine.submit_workflow(WorkflowSpec((root(rig),))).workflow_id
+    node = engine.tick_workflow(key).nodes["root"]
+    assert node.track_id
+    track = service.store.state(node.track_id)
+    doc = rig.doc()
+    rig.storage.publish(track, doc)
+    service.reconcile_track(node.track_id)
+    resumed = service.resume_experiment(node.track_id, allow_restart_from_scratch=True)
+    assert resumed.attempt_id != node.attempt_id
+    with (
+        patch.object(service, "poll_track") as poll,
+        patch.object(service, "stop_experiment") as cancel,
+    ):
+        wf = engine.stop_workflow(key) if stop else engine.tick_workflow(key)
+        poll.assert_not_called()
+        cancel.assert_not_called()
+    assert wf.status is WorkflowStatus.SUCCEEDED
+    assert wf.nodes["root"].artifacts == doc.artifacts
+    assert engine.stop_workflow(key) == wf
+
+
+@pytest.mark.parametrize("child", [True, False])
+def test_terminal_release_retry(rig: Rig, child: bool) -> None:
+    service = rig.service
+    service.add_target(
+        ExecutionTarget("limited", rig.provider, rig.storage, max_active_leases=1)
+    )
+    engine = WorkflowEngine(service, advisor=RightSizingAdvisor(service))
+    a = replace(
+        root(rig), candidate_targets=("limited",), policy=replace(rig.policy, max_cu=2)
+    )
+    nodes = (a, replace(a, node_id="b", depends_on=("root",))) if child else (a,)
+    key = engine.submit_workflow(WorkflowSpec(nodes)).workflow_id
+    first = engine.tick_workflow(key).nodes["root"]
+    track = service.store.state(first.track_id or "")
+    rig.storage.publish(track, rig.doc())
+    with patch.object(rig.provider, "release", side_effect=OSError()):
+        service.reconcile_track(track.track_id)
+        wf = engine.tick_workflow(key)
+        assert wf.nodes["root"].status is NodeStatus.SUCCEEDED
+        if child:
+            assert wf.nodes["b"].status is NodeStatus.PENDING
+        assert service.list_leases()[0].state is LeaseState.RELEASE_PENDING
+    (wf,) = engine.tick_all()
+    assert service.store.current(track.track_id)[2].state is LeaseState.RELEASED
+    if child:
+        assert wf.nodes["b"].status is NodeStatus.RUNNING
+    else:
+        assert not engine.tick_all()
+
+
+def test_transient_advisor_and_unlocked_bootstrap(rig: Rig) -> None:
+    engine = WorkflowEngine(rig.service, advisor=RightSizingAdvisor(rig.service))
+    key = engine.submit_workflow(WorkflowSpec((root(rig),))).workflow_id
+    with patch.object(
+        rig.provider, "estimate_rate_per_hour", side_effect=TargetUnavailableError()
+    ):
+        assert engine.tick_workflow(key).status is WorkflowStatus.PENDING
+    reader = WorkflowEngine(rig.service)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def probe(lease_id: str, config: NodeBootstrapConfig) -> None:
+            assert (
+                pool.submit(reader.get_workflow_state, key)
+                .result(timeout=3)
+                .nodes["root"]
+                .submitting
+            )
+
+        rig.provider.bootstrap_hook = probe
+        assert engine.tick_workflow(key).status is WorkflowStatus.RUNNING
+        assert rig.starts
+
+
+def test_advisor_waits_for_reattachment(rig: Rig) -> None:
+    service, _, _ = setup_targets(rig)
+    node = replace(root(rig), candidate_targets=("b",))
+    key = WorkflowEngine(service).submit_workflow(WorkflowSpec((node,))).workflow_id
+    restarted = LocalControlService(
+        state_dir=rig.path / "multi", targets=[service.resolve("a")]
+    )
+    engine = WorkflowEngine(restarted, advisor=RightSizingAdvisor(restarted))
+    assert engine.tick_workflow(key).status is WorkflowStatus.PENDING
+    restarted.add_target(service.resolve("b"))
+    restarted.register_inputs(rig.spec.compute_spec_sha256(), rig.code, target_id="b")
+    assert engine.tick_workflow(key).status is WorkflowStatus.RUNNING

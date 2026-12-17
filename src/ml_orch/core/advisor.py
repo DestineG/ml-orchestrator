@@ -36,7 +36,7 @@ class TargetProfile(Message):
     gpu_count: Count = 0
     gpu_vram_bytes: Count = 0
     ram_bytes: Count = 0
-    rate_per_hour: Amount = 0
+    rate_per_hour: Amount | None = None
     healthy: bool = True
     storage_namespace_id: Name | None = None
 
@@ -57,7 +57,7 @@ class RoutingRecommendation(Message):
 
 
 _GPU_OOM = re.compile(
-    "cuda out of memory|cuda oom|outofmemoryerror|cublas_status_alloc_failed|gpu oom",
+    "cuda error: out of memory|cuda out of memory|cuda oom|outofmemoryerror|cublas_status_alloc_failed|gpu oom",
     re.IGNORECASE,
 )
 _RAM_OOM = re.compile(
@@ -78,8 +78,9 @@ class _Usage:
     warned: bool = False
     ram_floor: int = 0
     gpu_floor: int = 0
+    unknown_capacity: bool = False
 
-    def add(self, a: AttemptRecord, source: TargetProfile) -> None:
+    def add(self, a: AttemptRecord, source: TargetProfile, gpu: bool) -> None:
         s = a.summary
         self.warned |= a.low_util_warned
         if s:
@@ -96,11 +97,13 @@ class _Usage:
             a.error_signature,
             a.terminal.error_signature if a.terminal else None,
         ):
-            if sig and _GPU_OOM.search(sig):
+            if gpu and sig and _GPU_OOM.search(sig):
+                self.unknown_capacity |= source.gpu_vram_bytes <= 0
                 self.gpu_floor = max(self.gpu_floor, source.gpu_vram_bytes + 1)
             elif sig and _RAM_OOM.search(sig.replace("_", " ")):
                 ram = True
         if ram:
+            self.unknown_capacity |= source.ram_bytes <= 0
             self.ram_floor = max(self.ram_floor, source.ram_bytes + 1)
 
     @property
@@ -145,12 +148,8 @@ class RightSizingAdvisor:
                 hw = tracks[key].spec.hardware
                 source = self.profiles.get(a.target_id)
                 if not source or source.target_id != a.target_id:
-                    source = TargetProfile(
-                        a.target_id,
-                        gpu_vram_bytes=hw.min_gpu_memory_bytes,
-                        ram_bytes=hw.min_ram_bytes,
-                    )
-                usage.add(a, source)
+                    source = TargetProfile(a.target_id)
+                usage.add(a, source, hw.gpu_count > 0)
         return usage
 
     def _rates(
@@ -161,7 +160,10 @@ class RightSizingAdvisor:
         ids: Sequence[str],
         usage: _Usage,
         namespace: str | None = None,
+        unavailable: set[str] | None = None,
     ) -> dict[str, float]:
+        if usage.unknown_capacity:
+            return {}
         hw = spec.hardware
         vram, ram = usage.floors(spec)
         rates: dict[str, float] = {}
@@ -202,14 +204,14 @@ class RightSizingAdvisor:
                     gpu_model=p.gpu_model if p and hw.gpu_count else hw.gpu_model,
                 )
                 estimate = target.provider.estimate_rate_per_hour(probe)
-                rate = p.rate_per_hour if p else estimate
-            except (
-                HardwareIncompatibleError,
-                UnsupportedCapabilityError,
-                TargetUnavailableError,
-            ):
+                rate = estimate if not p or p.rate_per_hour is None else p.rate_per_hour
+            except TargetUnavailableError:
+                if unavailable is not None:
+                    unavailable.add(key)
                 continue
-            if not math.isfinite(rate) or rate < 0:
+            except (HardwareIncompatibleError, UnsupportedCapabilityError):
+                continue
+            if not all(math.isfinite(v) and v >= 0 for v in (rate, estimate)):
                 continue
             if record.billing_unit is BillingUnit.NONE:
                 rate = 0.0
@@ -219,15 +221,25 @@ class RightSizingAdvisor:
                     if record.billing_unit is BillingUnit.CU
                     else policy.max_usd
                 )
-                if (
-                    cap is not None
-                    and rate
-                    * ((policy.hard_deadline_s + target.startup_margin_s) / 3600.0)
-                    > cap
-                ):
+                effective_rate = max(rate, estimate)
+                hours = (policy.hard_deadline_s + target.startup_margin_s) / 3600.0
+                if cap is not None and (cap <= 0 or effective_rate * hours > cap):
                     continue
             rates[key] = rate
         return rates
+
+    @staticmethod
+    def _rank(
+        data: Journal, rates: Mapping[str, float], ids: Sequence[str]
+    ) -> list[str]:
+        # Stable sorting preserves candidate order for ties.
+        return sorted(
+            (k for k in dict.fromkeys(ids) if k in rates),
+            key=lambda k: (
+                data.targets[k].billing_unit is not BillingUnit.NONE,
+                rates[k],
+            ),
+        )
 
     def rank_targets(
         self,
@@ -236,12 +248,15 @@ class RightSizingAdvisor:
         candidate_targets: Sequence[str],
         *,
         history_track_ids: Sequence[str] = (),
+        unavailable: set[str] | None = None,
     ) -> list[str]:
         with self.service.store.lock:
             data = self.service.store.data
         usage = self._history(data, spec, history_track_ids)
-        rates = self._rates(data, spec, policy, candidate_targets, usage)
-        return sorted(rates, key=rates.__getitem__)
+        rates = self._rates(
+            data, spec, policy, candidate_targets, usage, unavailable=unavailable
+        )
+        return self._rank(data, rates, candidate_targets)
 
     def recommend(
         self,
@@ -262,14 +277,12 @@ class RightSizingAdvisor:
         ns = data.targets[cur].storage_namespace_id if require_same_namespace else None
         usage = self._history(data, track.spec, [track_id])
         rates = self._rates(data, track.spec, track.policy, (*ids, cur), usage, ns)
-        eligible = tuple(
-            sorted((k for k in dict.fromkeys(ids) if k in rates), key=rates.__getitem__)
-        )
+        eligible = tuple(self._rank(data, rates, ids))
         best = eligible[0] if eligible else None
         confidence = round(min(1.0, usage.samples / 12.0), 3)
         savings = 0.0
         choice = cur if cur in rates else best
-        if usage.oom:
+        if usage.oom and cur not in rates:
             action, choice = AdvisorAction.UPSIZE, best
             reason = "ram_oom" if usage.ram_floor else "gpu_oom"
         elif usage.samples < 3:

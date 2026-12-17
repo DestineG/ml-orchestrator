@@ -1033,6 +1033,15 @@ class LocalControlService(ControlService):
                             )
                         )
                     return self.store.state(track_id)
+                if bound.state is L.ALLOCATING and not bound.acquire_sent:
+                    queued.require_active_on(bound)
+                    self.store.save(
+                        lease=bound.transition(L.RELEASE_PENDING).transition(
+                            L.RELEASED
+                        ),
+                        attempt=replace(queued, state=A.STOPPED, detached=True),
+                    )
+                    return self.store.state(track_id)
             target = self.resolve(self.store.current(track_id)[0].target_id)
             _t, a, l = self.store.current(track_id)
             before = self.store.state(track_id)

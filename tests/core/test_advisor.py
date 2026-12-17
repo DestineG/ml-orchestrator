@@ -52,6 +52,8 @@ def test_gate_and_utilization(rig: Rig) -> None:
     "signature",
     [
         "CUDA out of memory",
+        "CUDA error: out of memory",
+        "torch.cuda.OutOfMemoryError",
         "cuda OOM",
         "OutOfMemoryError",
         "CUBLAS_STATUS_ALLOC_FAILED",
@@ -178,3 +180,67 @@ def test_multi_gpu_and_weighted_attempts(rig: Rig) -> None:
     assert advisor.rank_targets(
         rig.spec, t.policy, ["default"], history_track_ids=[key]
     ) == ["default"]
+
+
+def test_free_first_and_provider_budget_floor(rig: Rig) -> None:
+    register(rig, "free", free=True)
+    register(rig, "paid")
+    profiles = {
+        "default": TargetProfile("default", gpu_count=1),
+        "paid": TargetProfile("paid", gpu_count=1, rate_per_hour=0),
+    }
+    advisor = RightSizingAdvisor(rig.service, profiles)
+    ids = ["default", "paid", "free"]
+    assert advisor.rank_targets(rig.spec, rig.policy, ids) == [
+        "free",
+        "paid",
+        "default",
+    ]
+    for cap in (0, 0.001):
+        assert advisor.rank_targets(rig.spec, replace(rig.policy, max_cu=cap), ids) == [
+            "free"
+        ]
+    rig.provider.rate_per_hour = 9999
+    profiles["default"] = replace(profiles["default"], rate_per_hour=0.1)
+    assert advisor.rank_targets(rig.spec, rig.policy, ids) == ["free", "paid"]
+
+
+@pytest.mark.parametrize("signature", ["OutOfMemoryError", "out of memory"])
+def test_cpu_oom_and_unknown_source(rig: Rig, signature: str) -> None:
+    rig.spec = replace(rig.spec, hardware=replace(rig.spec.hardware, gpu_count=0))
+    key = rig.start().track_id
+    register(rig, "big")
+    store = rig.service.store
+    _, a, _ = store.current(key)
+    store.save(attempt=replace(a, error_signature=signature))
+    profiles = {"big": TargetProfile("big", ram_bytes=200)}
+    advisor = RightSizingAdvisor(rig.service, profiles)
+    for size in (None, 0, 100):
+        if size is not None:
+            profiles["default"] = TargetProfile("default", ram_bytes=size)
+        rec = advisor.recommend(key)
+        assert rec.reason == "ram_oom" and rec.min_gpu_memory_bytes == 0
+        assert rec.recommended_target_id == ("big" if size else None)
+
+
+def test_gpu_oom_unknown_capacity_and_larger_resume(rig: Rig) -> None:
+    key = rig.start().track_id
+    register(rig, "small")
+    store = rig.service.store
+    _, a, _ = store.current(key)
+    old = replace(
+        a,
+        attempt_id="old",
+        target_id="small",
+        detached=True,
+        error_signature="cuda oom",
+    )
+    store.save(attempt=old)
+    store.save(attempt=replace(a, summary=UsageSummary(5, 80)))
+    profiles = {"default": TargetProfile("default", gpu_count=1, gpu_vram_bytes=100)}
+    advisor = RightSizingAdvisor(rig.service, profiles)
+    assert advisor.recommend(key).recommended_target_id is None
+    profiles["small"] = TargetProfile("small", gpu_count=1, gpu_vram_bytes=80)
+    rec = advisor.recommend(key)
+    assert rec.min_gpu_memory_bytes == 81 and rec.action is Action.KEEP
+    assert rec.feasible_targets == ("default",)

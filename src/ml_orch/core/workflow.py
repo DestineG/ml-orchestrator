@@ -42,6 +42,7 @@ from ml_orch.contracts.errors import (
     HardwareIncompatibleError,
     IdempotencyConflictError,
     MlOrchError,
+    StorageConflictError,
     StorageIntegrityError,
     TargetUnavailableError,
 )
@@ -255,9 +256,11 @@ def _select(parent: NodeState, binding: ArtifactBinding) -> ObjectRef:
             return parent.resume_anchor
     elif binding.artifact_name:
         name = binding.artifact_name
-        matches = [
-            r for r in parent.artifacts if r.uri == name or r.uri.endswith("/" + name)
-        ]
+        prefix = f"tracks/{parent.track_id}/attempts/{parent.attempt_id}/"
+        paths = {prefix + "artifacts/" + name}
+        if name == "result.json":
+            paths.add(prefix + name)
+        matches = [r for r in parent.artifacts if r.uri in paths]
         if len(matches) == 1:
             return matches[0]
     else:
@@ -308,7 +311,7 @@ class WorkflowEngine:
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
-        # Outermost lock. Control WAL transactions only cover local snapshots.
+        # Only load or commit the journal here. Provider and storage I/O run outside.
         with self._mutex, self.path.with_suffix(".lock").open("a+b") as handle:
             handle.seek(0)
             if sys.platform == "win32":
@@ -351,19 +354,26 @@ class WorkflowEngine:
                 os.close(fd)
         self._journal = journal
 
-    def _save(self, wf: WorkflowState, nodes: Mapping[str, NodeState]) -> WorkflowState:
+    def _save(
+        self, wf: WorkflowState, nodes: Mapping[str, NodeState], *, stop: bool = False
+    ) -> WorkflowState:
+        stopped = wf.stop_requested or stop
         state = replace(
             wf,
             nodes=nodes,
-            status=_status(nodes, wf.stop_requested),
+            stop_requested=stopped,
+            status=_status(nodes, stopped),
             updated_at_s=time.time(),
         )
-        self._commit(
-            replace(
-                self._journal,
-                workflows={**self._journal.workflows, wf.workflow_id: state},
+        with self._locked():
+            if self._journal.workflows[wf.workflow_id] != wf:
+                raise GenerationConflictError("stale workflow tick")
+            self._commit(
+                replace(
+                    self._journal,
+                    workflows={**self._journal.workflows, wf.workflow_id: state},
+                )
             )
-        )
         return state
 
     def _targets(self, node: WorkflowNode) -> tuple[str, ...]:
@@ -392,6 +402,12 @@ class WorkflowEngine:
                     return self._journal.workflows[prior.workflow_id]
                 receipts[idempotency_key] = WorkflowReceipt(digest, key)
             for node in _ordered(spec):
+                if (
+                    node.relay_after
+                    and not node.policy.allow_warm_reuse
+                    and not node.allow_cold_fallback
+                ):
+                    raise ValueError("strict relay requires allow_warm_reuse=True")
                 ids = self._targets(node)
                 if len(ids) != len(set(ids)) or not any(self._active(k) for k in ids):
                     raise ValueError("duplicate candidates or no active target")
@@ -426,13 +442,20 @@ class WorkflowEngine:
             self.tick_workflow(w.workflow_id)
             for w in self.list_workflows()
             if w.status in (WorkflowStatus.PENDING, WorkflowStatus.RUNNING)
+            or self._pending_releases(w)
         ]
 
     def _receipt(self, key: str, receipt: ArtifactBridgeReceipt) -> None:
         try:
-            self._commit(
-                replace(self._journal, bridges={**self._journal.bridges, key: receipt})
-            )
+            with self._locked():
+                prior = self._journal.bridges.get(key)
+                if prior and prior not in (receipt, replace(receipt, destination=None)):
+                    raise GenerationConflictError("bridge receipt changed")
+                self._commit(
+                    replace(
+                        self._journal, bridges={**self._journal.bridges, key: receipt}
+                    )
+                )
         except OSError as exc:
             # A failed fsync can leave the new image on disk. Abort this tick
             # instead of treating it as a retryable storage adapter failure.
@@ -447,8 +470,21 @@ class WorkflowEngine:
             _verify_head(storage, ref)
             return ref
         key = hashlib.sha256(canonical_json([a, b, ref.to_dict()])).hexdigest()
-        uri = f"workflow/bridges/{key}"
-        receipt = self._journal.bridges.get(key)
+        with self.service.store.mutex("workflow-bridge", key):
+            return self._copy_bridge(src.storage, storage, ref, a, b, key)
+
+    def _copy_bridge(
+        self,
+        source: StorageBackend,
+        storage: StorageBackend,
+        ref: ObjectRef,
+        a: str,
+        b: str,
+        key: str,
+    ) -> ObjectRef:
+        uri = f"inputs/workflow/bridges/{key}"
+        with self._locked():
+            receipt = self._journal.bridges.get(key)
         result = None
         if receipt:
             if (
@@ -476,7 +512,7 @@ class WorkflowEngine:
         if result is None:
             with TemporaryDirectory() as directory:
                 tmp = Path(directory) / "object"
-                _download(src.storage, ref, tmp)
+                _download(source, ref, tmp)
                 if receipt is None:
                     oid = (
                         storage.pregenerate_id()
@@ -485,9 +521,20 @@ class WorkflowEngine:
                     )
                     receipt = ArtifactBridgeReceipt(a, b, ref, uri, oid)
                     self._receipt(key, receipt)
-                result = storage.put_file(
-                    str(tmp), uri, object_id=receipt.object_id, packaging=ref.packaging
-                )
+                try:
+                    result = storage.put_file(
+                        str(tmp),
+                        uri,
+                        object_id=receipt.object_id,
+                        packaging=ref.packaging,
+                    )
+                except StorageConflictError:
+                    if (
+                        not receipt.object_id
+                        or (existing := storage.head(receipt.object_id)) is None
+                    ):
+                        raise
+                    result = existing
         assert receipt
         if (
             result.uri != uri
@@ -587,17 +634,34 @@ class WorkflowEngine:
                     relay=intent.relay,
                 )
             except (MlOrchError, OSError, ValueError, KeyError) as exc:
-                # A provider error after reservation must never start a second track.
-                if not self._enrolled(intent):
-                    if isinstance(exc, HardwareIncompatibleError):
+                enrolled = self._enrolled(intent)
+                if isinstance(exc, HardwareIncompatibleError):
+                    with self.service.store.lock:
+                        data = self.service.store.data
+                        attempt = data.attempts.get(intent.attempt_id)
+                        lease = (
+                            data.leases.get(attempt.request_id or "")
+                            if attempt
+                            else None
+                        )
+                    if not enrolled or (
+                        lease is not None
+                        and lease.descriptor is None
+                        and lease.state is LeaseState.RELEASED
+                    ):
                         return replace(
                             state,
+                            status=NodeStatus.PENDING,
                             submitting=None,
+                            track_id=None,
+                            attempt_id=None,
+                            target_id=None,
                             rejected_targets=(
                                 *state.rejected_targets,
                                 intent.target_id,
                             ),
                         )
+                if not enrolled:
                     if isinstance(exc, TargetUnavailableError):
                         return replace(state, submitting=None)
                     if isinstance(exc, OSError) or (
@@ -623,24 +687,38 @@ class WorkflowEngine:
         nodes: dict[str, NodeState],
         node: WorkflowNode,
         attempted: str | None,
-    ) -> None:
+    ) -> WorkflowState:
         key = node.node_id
         state = nodes[key]
+        unavailable: set[str] = set()
         try:
             candidates = [
                 k for k in self._targets(node) if k not in state.rejected_targets
             ]
+            parent = nodes[node.relay_after].target_id if node.relay_after else None
+            if node.relay_after and not node.allow_cold_fallback:
+                candidates = [
+                    k
+                    for k in candidates
+                    if k == parent and node.policy.allow_warm_reuse
+                ]
             if self.advisor and not node.target_id:
                 candidates = self.advisor.rank_targets(
                     node.spec,
                     node.policy,
                     candidates,
                     history_track_ids=node.history_track_ids,
+                    unavailable=unavailable,
                 )
-        except (ValueError, TargetUnavailableError) as exc:
+            if parent and parent in candidates:
+                candidates.remove(parent)
+                candidates.insert(0, parent)
+        except TargetUnavailableError:
+            return wf
+        except ValueError as exc:
             nodes[key] = self._failed(state, str(exc))
-            return
-        deferred = False
+            return wf
+        deferred = bool(unavailable)
         registered = {t.target_id for t in self.service.list_targets()}
         for target in candidates:
             if target not in registered:
@@ -661,51 +739,116 @@ class WorkflowEngine:
                 state = nodes[key] = replace(
                     state, rejected_targets=(*state.rejected_targets, target)
                 )
-                self._save(wf, nodes)
+                wf = self._save(wf, nodes)
                 continue
             except TargetUnavailableError:
                 deferred = True
                 continue
             except OSError:
-                return
+                return wf
             except (ValueError, KeyError, MlOrchError) as exc:
                 if (
                     isinstance(exc, MlOrchError)
                     and exc.retryable
                     and not isinstance(exc, StorageIntegrityError)
                 ):
-                    return
+                    return wf
                 nodes[key] = self._failed(state, str(exc))
-                return
+                return wf
             nodes[key] = replace(state, submitting=intent)
-            self._save(wf, nodes)
+            wf = self._save(wf, nodes)
             state = nodes[key] = self._enroll(wf, node, nodes[key])
-            self._save(wf, nodes)
+            wf = self._save(wf, nodes)
             if state.status is not NodeStatus.PENDING or state.submitting:
-                return
+                return wf
             deferred |= target not in state.rejected_targets
         if not deferred:
             nodes[key] = self._failed(state, "no eligible targets")
+        return wf
 
-    def _poll(self, state: NodeState, stopping: bool) -> NodeState:
+    def _stop_node(self, state: NodeState) -> None:
         assert state.track_id
+        store = self.service.store
         try:
-            if stopping:
-                # A stale runtime heartbeat must not undo a drain request.
-                observed = self.service.reconcile_track(state.track_id)
-            else:
-                observed = self.service.poll_track(state.track_id, log_offset=None)
-            if observed.lease_state is LeaseState.RELEASE_PENDING:
-                self.service.reconcile_track(state.track_id)
+            with store.track_lock(state.track_id):
+                track, _, _ = store.snapshot(state.track_id)
+                if track.attempt_id == state.attempt_id:
+                    self.service.stop_experiment(state.track_id)
         except (OSError, MlOrchError):
             pass
-        track, attempt, _ = self.service.store.snapshot(state.track_id)
+
+    def _reconcile_stop(self, state: NodeState) -> None:
+        assert state.track_id
+        store = self.service.store
+        _, attempt, lease = store.snapshot(state.track_id)
+        if not lease or attempt.attempt_id != state.attempt_id:
+            return
+        # Never enter the launch path after an authoritative absence.
+        if lease.state is LeaseState.ALLOCATING and lease.acquire_sent:
+            with store.request_os_lock(lease.request_id):
+                store.save(lease=lease.transition(LeaseState.ALLOCATION_UNKNOWN))
+            _, _, lease = store.current(state.track_id)
+        if lease.state is LeaseState.ALLOCATION_UNKNOWN:
+            lease = self.service.reconciler.reconcile_allocation(lease.request_id)
+        if lease.state is LeaseState.ALLOCATING:
+            self._stop_node(state)
+        elif lease.state is LeaseState.BOOTSTRAPPING:
+            attempt.require_active_on(lease)
+            store.save(
+                attempt=replace(attempt, state=AttemptState.STOPPED),
+                lease=lease.transition(LeaseState.RELEASE_PENDING),
+            )
+            self.service.reconciler.reconcile_lease(lease.request_id)
+        elif lease.state is not LeaseState.ALLOCATION_UNKNOWN:
+            self.service._reconcile_track(state.track_id)
+            if not attempt.start_accepted:
+                self._stop_node(state)
+
+    def _pending_releases(self, wf: WorkflowState) -> set[str]:
+        with self.service.store.lock:
+            data = self.service.store.data
+            return {
+                lease.request_id
+                for node in wf.nodes.values()
+                if node.status not in (NodeStatus.PENDING, NodeStatus.RUNNING)
+                and node.attempt_id
+                and (attempt := data.attempts.get(node.attempt_id))
+                and (lease := data.leases.get(attempt.request_id or ""))
+                and lease.state is LeaseState.RELEASE_PENDING
+                and node.attempt_id == (lease.owner_attempt_id or lease.last_attempt_id)
+            }
+
+    def _poll(self, state: NodeState, stopping: bool) -> NodeState:
+        assert state.track_id and state.attempt_id
+        store = self.service.store
+        try:
+            with store.track_lock(state.track_id):
+                if store.snapshot(state.track_id)[0].attempt_id == state.attempt_id:
+                    if stopping:
+                        self._reconcile_stop(state)
+                    else:
+                        observed = self.service.poll_track(
+                            state.track_id, log_offset=None
+                        )
+                        if observed.lease_state is LeaseState.RELEASE_PENDING:
+                            self.service.reconcile_track(state.track_id)
+        except (OSError, MlOrchError):
+            pass
+        with store.lock:
+            track = store.data.tracks[state.track_id]
+            attempt = store.data.attempts[state.attempt_id]
         if attempt.state is AttemptState.SUCCEEDED:
+            current = track.attempt_id == state.attempt_id
+            terminal = attempt.terminal
             return replace(
                 state,
                 status=NodeStatus.SUCCEEDED,
-                artifacts=track.result,
-                resume_anchor=track.resume_anchor,
+                artifacts=track.result
+                if current
+                else (terminal.artifacts if terminal else ()),
+                resume_anchor=track.resume_anchor
+                if current
+                else (terminal.resume_anchor if terminal else None),
             )
         if attempt.state is AttemptState.STOPPED:
             return replace(state, status=NodeStatus.STOPPED)
@@ -732,15 +875,12 @@ class WorkflowEngine:
             if state.submitting:
                 attempted[node.node_id] = state.submitting.target_id
                 nodes[node.node_id] = self._enroll(wf, node, state)
-                self._save(wf, nodes)
+                wf = self._save(wf, nodes)
         if wf.stop_requested:
             # Cancel all queued jobs before polling can dispatch a successor.
             for state in nodes.values():
                 if state.status is NodeStatus.RUNNING and state.track_id:
-                    try:
-                        self.service.stop_experiment(state.track_id)
-                    except (OSError, GenerationConflictError, TargetUnavailableError):
-                        pass
+                    self._stop_node(state)
         for key, state in nodes.items():
             if state.status is NodeStatus.RUNNING:
                 nodes[key] = self._poll(state, wf.stop_requested)
@@ -759,18 +899,25 @@ class WorkflowEngine:
                     state, status=NodeStatus.SKIPPED if parents else NodeStatus.STOPPED
                 )
             elif parents.issubset({NodeStatus.SUCCEEDED}):
-                self._admit(wf, nodes, node, attempted.get(key))
+                wf = self._admit(wf, nodes, node, attempted.get(key))
         return self._save(wf, nodes)
 
     def tick_workflow(self, workflow_id: str) -> WorkflowState:
-        with self._locked():
-            wf = self._journal.workflows[workflow_id]
+        with self.service.store.mutex(str(self.path), workflow_id):
+            wf = self.get_workflow_state(workflow_id)
+            for request_id in self._pending_releases(wf):
+                try:
+                    self.service.reconciler.reconcile_lease(request_id)
+                except (OSError, MlOrchError):
+                    pass
             if wf.status not in (WorkflowStatus.PENDING, WorkflowStatus.RUNNING):
                 return wf
             return self._tick(wf)
 
     def stop_workflow(self, workflow_id: str) -> WorkflowState:
-        with self._locked():
-            wf = self._journal.workflows[workflow_id]
-            stopped = self._save(replace(wf, stop_requested=True), wf.nodes)
+        with self.service.store.mutex(str(self.path), workflow_id):
+            wf = self.get_workflow_state(workflow_id)
+            if wf.status not in (WorkflowStatus.PENDING, WorkflowStatus.RUNNING):
+                return wf
+            stopped = self._save(wf, wf.nodes, stop=True)
             return self._tick(stopped)
