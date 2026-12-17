@@ -30,6 +30,7 @@ from ml_orch.contracts.errors import (
     StorageAuthExpiredError,
     StorageConflictError,
     StorageIntegrityError,
+    UnsupportedCapabilityError,
 )
 from ml_orch.contracts.runtime_api import MAX_HTTP_PAYLOAD_BYTES
 from ml_orch.contracts.storage import (
@@ -38,6 +39,7 @@ from ml_orch.contracts.storage import (
     DownloadRequest,
     DownloadResponse,
     StorageBackend,
+    StorageCapabilities,
     StorageProxyClient,
     StorageProxyPolicy,
     UploadRequest,
@@ -171,7 +173,10 @@ class StorageProxyCore:
                 raise PathSecurityError("backend mismatch")
             result = fn()
         except (MlOrchError, OSError) as exc:
-            if isinstance(exc, (PathSecurityError, StorageConflictError)):
+            if isinstance(
+                exc,
+                (PathSecurityError, StorageConflictError, UnsupportedCapabilityError),
+            ):
                 raise
             with self._failure_lock:
                 now = time.monotonic()
@@ -190,6 +195,9 @@ class StorageProxyCore:
         with self._failure_lock:
             self._failure_since = None
         return result
+
+    def capabilities(self) -> StorageCapabilities:
+        return self.backend.capabilities()
 
     def pregenerate_id(self) -> str:
         return self._call(self.backend.pregenerate_id)
@@ -242,7 +250,9 @@ class StorageProxyCore:
     ) -> UploadResponse:
         created = True
         try:
-            ref = self.backend.put_file(str(tmp), r.uri, object_id=r.object_id)
+            ref = self.backend.put_file(
+                str(tmp), r.uri, object_id=r.object_id, packaging=r.packaging
+            )
         except StorageConflictError:
             if (
                 not r.object_id
@@ -336,6 +346,9 @@ class InProcessStorageProxy:
     def __init__(self, core: StorageProxyClient):
         self.core = core
 
+    def capabilities(self) -> StorageCapabilities:
+        return self.core.capabilities()
+
     def pregenerate_id(self) -> str:
         return self.core.pregenerate_id()
 
@@ -390,7 +403,9 @@ class UnixSocketStorageProxyServer:
                     op = req["op"]
                     body = req["body"]
                     result: object
-                    if op == "pregenerate_id":
+                    if op == "capabilities":
+                        result = core.capabilities().to_dict()
+                    elif op == "pregenerate_id":
                         result = core.pregenerate_id()
                     elif op == "upload":
                         result = core.upload(UploadRequest.from_dict(body)).to_dict()
@@ -456,6 +471,9 @@ class UnixSocketStorageProxyClient:
         if "failure" in response:
             raise OSError(response["failure"])
         return response["result"]
+
+    def capabilities(self) -> StorageCapabilities:
+        return StorageCapabilities.from_dict(self._rpc("capabilities"))
 
     def pregenerate_id(self) -> str:
         return str(self._rpc("pregenerate_id"))

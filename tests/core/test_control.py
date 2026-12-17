@@ -20,7 +20,12 @@ from ml_orch.contracts.compute import (
 )
 from ml_orch.contracts.enums import AttemptState as A
 from ml_orch.contracts.enums import EventKind as E
-from ml_orch.contracts.enums import IsolationMode, StorageVisibility, TrustLevel
+from ml_orch.contracts.enums import (
+    IsolationMode,
+    ObjectPackaging,
+    StorageVisibility,
+    TrustLevel,
+)
 from ml_orch.contracts.enums import LeaseState as L
 from ml_orch.contracts.enums import ManifestKind as M
 from ml_orch.contracts.errors import (
@@ -103,7 +108,12 @@ class MemoryStorage(StorageBackend):
         raise NotImplementedError
 
     def put_file(
-        self, local_path: str, uri: str, *, object_id: str | None = None
+        self,
+        local_path: str,
+        uri: str,
+        *,
+        object_id: str | None = None,
+        packaging: ObjectPackaging = ObjectPackaging.FILE,
     ) -> ObjectRef:
         raise NotImplementedError
 

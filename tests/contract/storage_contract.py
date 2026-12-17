@@ -46,7 +46,9 @@ def run_storage_backend_contract(
         ]:
             uri = prefix + "/" + path.name
             key = store.pregenerate_id() if caps.supports_pregenerated_id else None
-            ref = store.put_file(str(path), uri, object_id=key)
+            ref = store.put_file(
+                str(path), uri, object_id=key, packaging=packaging
+            )
             refs.append(ref)
             assert ref.backend == caps.backend_name and ref.uri == uri
             assert ref.packaging is packaging

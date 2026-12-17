@@ -101,14 +101,16 @@ class LocalDirBackend:
         return path
 
     def put_file(
-        self, local_path: str, uri: str, *, object_id: str | None = None
+        self,
+        local_path: str,
+        uri: str,
+        *,
+        object_id: str | None = None,
+        packaging: ObjectPackaging = ObjectPackaging.FILE,
     ) -> ObjectRef:
         if object_id is not None:
             raise UnsupportedCapabilityError()
         key = hashlib.sha256(uri.encode()).hexdigest()
-        packaging = (
-            ObjectPackaging.TAR if local_path.endswith(".tar") else ObjectPackaging.FILE
-        )
         size, digest = _copy(Path(local_path), self._path(key))
         with _temporary(self.root) as tmp:
             with tmp.open("wb") as out:
@@ -256,17 +258,25 @@ class FaultInjectingStorageBackend:
             raise OSError("upload aborted")
 
     def put_file(
-        self, local_path: str, uri: str, *, object_id: str | None = None
+        self,
+        local_path: str,
+        uri: str,
+        *,
+        object_id: str | None = None,
+        packaging: ObjectPackaging = ObjectPackaging.FILE,
     ) -> ObjectRef:
         with self._lock:
             self._fault(local_path, object_id)
             if not (self.simulate_duplicate_names or self.simulate_pregenerated_id):
-                return self.backend.put_file(local_path, uri, object_id=object_id)
+                return self.backend.put_file(
+                    local_path, uri, object_id=object_id, packaging=packaging
+                )
             physical = uri + "." + uuid4().hex if self.simulate_duplicate_names else uri
             inner = self.backend.put_file(
                 local_path,
                 physical,
                 object_id=None if self.simulate_pregenerated_id else object_id,
+                packaging=packaging,
             )
             public = replace(inner, uri=uri, object_id=object_id or inner.object_id)
             self._aliases[public.object_id] = (public, inner)

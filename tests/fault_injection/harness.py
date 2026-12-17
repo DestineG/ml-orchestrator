@@ -15,6 +15,7 @@ from pathlib import Path
 
 from ml_orch.contracts.compute import HardwareRequirement, NodeBootstrapConfig
 from ml_orch.contracts.enums import AttemptState as A
+from ml_orch.contracts.enums import ObjectPackaging
 from ml_orch.contracts.errors import MlOrchError
 from ml_orch.contracts.runtime_api import (
     RuntimeStateResponse,
@@ -120,12 +121,19 @@ class FaultStore(FaultInjectingStorageBackend):
         super().get_file(ref, local_path)
 
     def put_file(
-        self, local_path: str, uri: str, *, object_id: str | None = None
+        self,
+        local_path: str,
+        uri: str,
+        *,
+        object_id: str | None = None,
+        packaging: ObjectPackaging = ObjectPackaging.FILE,
     ) -> ObjectRef:
         if self.before_upload and "/checkpoints/" in uri:
             self.before_upload()
         try:
-            return super().put_file(local_path, uri, object_id=object_id)
+            return super().put_file(
+                local_path, uri, object_id=object_id, packaging=packaging
+            )
         except OSError as exc:
             self.upload_errno = exc.errno
             raise

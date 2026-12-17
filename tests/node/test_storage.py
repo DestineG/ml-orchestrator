@@ -182,10 +182,17 @@ def test_mutation(tmp_path: Path, directory: bool) -> None:
 
     class Mutator(LocalDirBackend):
         def put_file(
-            self, local_path: str, uri: str, *, object_id: str | None = None
+            self,
+            local_path: str,
+            uri: str,
+            *,
+            object_id: str | None = None,
+            packaging: ObjectPackaging = ObjectPackaging.FILE,
         ) -> ObjectRef:
             member.write_bytes(b"changed")
-            return super().put_file(local_path, uri)
+            return super().put_file(
+                local_path, uri, object_id=object_id, packaging=packaging
+            )
 
     backend = Mutator(tmp_path / "store")
     with pytest.raises(StorageIntegrityError):
