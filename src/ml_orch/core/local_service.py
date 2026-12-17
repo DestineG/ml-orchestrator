@@ -705,6 +705,7 @@ class LocalControlService(ControlService):
                     UnsupportedCapabilityError,
                     HardwareIncompatibleError,
                     BudgetExceededError,
+                    TargetUnavailableError,
                 ) as exc:
                     self.store.save(
                         lease=l.transition(L.RELEASE_PENDING).transition(L.RELEASED),

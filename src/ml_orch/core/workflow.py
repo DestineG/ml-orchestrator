@@ -665,7 +665,7 @@ class WorkflowEngine:
                 )
             except (MlOrchError, OSError, ValueError, KeyError) as exc:
                 enrolled = self._enrolled(intent)
-                if isinstance(exc, HardwareIncompatibleError):
+                if isinstance(exc, (HardwareIncompatibleError, TargetUnavailableError)):
                     with self.service.store.lock:
                         data = self.service.store.data
                         attempt = data.attempts.get(intent.attempt_id)
@@ -679,6 +679,9 @@ class WorkflowEngine:
                         and lease.descriptor is None
                         and lease.state is LeaseState.RELEASED
                     ):
+                        reject_target = isinstance(exc, HardwareIncompatibleError) or (
+                            enrolled and intent.relay is not None
+                        )
                         return replace(
                             state,
                             status=NodeStatus.PENDING,
@@ -687,8 +690,9 @@ class WorkflowEngine:
                             attempt_id=None,
                             target_id=None,
                             rejected_targets=(
-                                *state.rejected_targets,
-                                intent.target_id,
+                                (*state.rejected_targets, intent.target_id)
+                                if reject_target
+                                else state.rejected_targets
                             ),
                         )
                 if not enrolled:

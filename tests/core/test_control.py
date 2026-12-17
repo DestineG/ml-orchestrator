@@ -1275,3 +1275,26 @@ def test_gpu_model_word_boundary_matching(
 ) -> None:
     assert LocalControlService._gpu_matches(required, actual) is expected
 
+
+def test_acquire_target_unavailable_releases_budget_and_fails_cleanly(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.service.ledger.update_account(rig.provider.get_billing())
+    before_available = rig.service.ledger.available
+    monkeypatch.setattr(
+        rig.provider,
+        "acquire",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            TargetUnavailableError("Allocation refused (precondition failed)")
+        ),
+    )
+    with pytest.raises(TargetUnavailableError, match="Allocation refused"):
+        rig.service.submit_experiment(rig.spec, rig.policy)
+    leases = rig.service.list_leases()
+    assert len(leases) == 1
+    assert leases[0].state is L.RELEASED and leases[0].descriptor is None
+    assert rig.service.ledger.available == before_available
+    attempt = next(iter(rig.service.store.data.attempts.values()))
+    assert attempt.state is A.FAILED and attempt.detached
+
+

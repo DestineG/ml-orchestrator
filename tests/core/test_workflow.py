@@ -852,3 +852,42 @@ def test_bridge_conflict_raises_instead_of_failing_node(rig: Rig) -> None:
     ):
         engine.tick_workflow(key)
     assert engine.get_workflow_state(key).nodes["root"].status is NodeStatus.PENDING
+
+
+def test_workflow_failover_and_retry_on_acquire_target_unavailable(rig: Rig) -> None:
+    service, _, _ = setup_targets(rig)
+    pa = service.resolve("a").provider
+    engine = WorkflowEngine(service)
+    # 1) Failover from unavailable "a" to healthy "b" within the same tick.
+    small_pol = replace(rig.policy, max_cu=2)
+    node_multi = replace(
+        root(rig), target_id=None, candidate_targets=("a", "b"), policy=small_pol
+    )
+    wf_multi = engine.submit_workflow(WorkflowSpec((node_multi,))).workflow_id
+    with patch.object(
+        pa,
+        "acquire",
+        side_effect=TargetUnavailableError("Allocation refused (precondition failed)"),
+    ):
+        state = engine.tick_workflow(wf_multi)
+    assert state.nodes["root"].status is NodeStatus.RUNNING
+    assert state.nodes["root"].target_id == "b"
+    assert "a" not in state.nodes["root"].rejected_targets
+    leases_a = [l for l in service.list_leases("a")]
+    assert len(leases_a) == 1 and leases_a[0].state is LeaseState.RELEASED
+
+    # 2) Single target temporarily unavailable -> stays PENDING and succeeds on retry.
+    node_single = replace(root(rig), node_id="solo", target_id="a", policy=small_pol)
+    wf_single = engine.submit_workflow(WorkflowSpec((node_single,))).workflow_id
+    with patch.object(
+        pa,
+        "acquire",
+        side_effect=TargetUnavailableError("Allocation refused (precondition failed)"),
+    ):
+        pending = engine.tick_workflow(wf_single)
+    assert pending.nodes["solo"].status is NodeStatus.PENDING
+    assert pending.nodes["solo"].submitting is None
+    retried = engine.tick_workflow(wf_single)
+    assert retried.nodes["solo"].status is NodeStatus.RUNNING
+    assert retried.nodes["solo"].target_id == "a"
+

@@ -29,6 +29,7 @@ from ml_orch.contracts.enums import ProviderInstanceState as State
 from ml_orch.contracts.errors import (
     AllocationAmbiguousError,
     HardwareIncompatibleError,
+    TargetUnavailableError,
     UnsupportedCapabilityError,
 )
 from ml_orch.providers.compute.colab import (
@@ -942,4 +943,50 @@ def test_colab_node_template_allowlist_and_cuda_ld_path(
         proxy = service.call_args.args[1]
         assert str((tmp_path / "att1").resolve()) in proxy.policy.local_path_allowlist
         assert os.environ["LD_LIBRARY_PATH"].startswith("/usr/lib64-nvidia:")
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "[colab] Allocation refused (precondition failed). This can mean too many active sessions.",
+        "HTTP 503: capacity unavailable",
+        "HTTP 412 Precondition Failed",
+        "HTTP 429: too many requests",
+        "insufficient compute units",
+    ],
+)
+def test_acquire_definitive_refusal_raises_target_unavailable(
+    tmp_path: Path, detail: str
+) -> None:
+    cli = FakeCLI(tmp_path)
+    cli.error = detail
+    with pytest.raises(TargetUnavailableError):
+        cli.provider.acquire("req-refused", HardwareRequirement(gpu_model="L4"))
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        OSError("connection reset"),
+        subprocess.TimeoutExpired(["colab", "new"], 60),
+    ],
+)
+def test_acquire_ambiguous_errors_stay_ambiguous(
+    tmp_path: Path, exc: BaseException
+) -> None:
+    cli = FakeCLI(tmp_path)
+
+    def boom(*_args: object, **_kwargs: object) -> CommandResult:
+        raise exc
+
+    provider = ColabProvider(
+        account_id="research",
+        runner=boom,
+        spawner=cli.spawn,
+        key_path=cli.key,
+        colab_bin=BINARY,
+    )
+    with pytest.raises(AllocationAmbiguousError):
+        provider.acquire("req-ambig", HardwareRequirement(gpu_model="L4"))
+
 

@@ -42,6 +42,7 @@ from ml_orch.contracts.enums import (
 from ml_orch.contracts.errors import (
     AllocationAmbiguousError,
     HardwareIncompatibleError,
+    TargetUnavailableError,
     UnsupportedCapabilityError,
 )
 from ml_orch.contracts.storage import StorageProxyPolicy
@@ -49,6 +50,13 @@ from ml_orch.contracts.storage import StorageProxyPolicy
 _OWNER = ResourceOwnership.EPHEMERAL_OWNED
 _RATES = {"CPU": 0.08, "T4": 1.96, "L4": 4.82, "G4": 5.5, "A100": 13.08, "H100": 15.0}
 _ENDPOINT = re.compile(r"(?<![\w-])(?:m|(?:gpu|tpu)-[a-z0-9]+)-s-[\w-]+")
+_REFUSED = re.compile(
+    r"Allocation refused|precondition failed|too many active sessions"
+    r"|capacity unavailable|no capacity|out of capacity|cannot connect to gpu backend"
+    r"|insufficient compute units|quota exceeded|not eligible"
+    r"|\bHTTP\s*(?:412|429|503)\b",
+    re.IGNORECASE,
+)
 _BUSY = "HTTP 429: Already-active SSH session"
 _CAPS = ComputeCapabilities(
     provider_name="colab",
@@ -467,7 +475,11 @@ class ColabProvider:
         with self._lock:
             try:
                 result = self._call(*args)
-            except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            except RuntimeError as exc:
+                if _REFUSED.search(str(exc)):
+                    raise TargetUnavailableError(str(exc)) from exc
+                raise AllocationAmbiguousError(request_id) from exc
+            except (OSError, subprocess.SubprocessError) as exc:
                 raise AllocationAmbiguousError(request_id) from exc
             match = _ENDPOINT.search(result.stdout + "\n" + result.stderr)
             key = match.group() if match else name
