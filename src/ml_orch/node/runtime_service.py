@@ -321,6 +321,12 @@ class RuntimeService:
             if idle_watchdog_timeout_s is not None
             else float(os.getenv("ML_ORCH_IDLE_WATCHDOG_TIMEOUT_S", "0"))
         )
+        boot_ttl = float(os.getenv("ML_ORCH_IDLE_TTL_S", "0"))
+        self._idle_watchdog_margin_s = (
+            max(0.0, self.idle_watchdog_timeout_s - boot_ttl)
+            if self.idle_watchdog_timeout_s > 0 and boot_ttl > 0
+            else 0.0
+        )
         self.handoff_token = handoff_token or os.getenv("ML_ORCH_HANDOFF_TOKEN") or None
         self.lease_id = expected_lease_id or lease_id or os.getenv("ML_ORCH_LEASE_ID")
         self.track_id = expected_track_id or os.getenv("ML_ORCH_TRACK_ID")
@@ -627,6 +633,8 @@ class RuntimeService:
                     expiry=expiry,
                     prefix=prefix.rstrip("/"),
                     launched=False,
+                    allow_warm_reuse=body.policy.allow_warm_reuse,
+                    idle_ttl_s=body.policy.idle_ttl_s,
                     launch_token=uuid4().hex,
                     boot_id=_boot_id(),
                     stop_requested=False,
@@ -680,6 +688,7 @@ class RuntimeService:
                 raise ValueError("revision too large for state")
             self._save(
                 allow_warm_reuse=b.policy.allow_warm_reuse,
+                idle_ttl_s=b.policy.idle_ttl_s,
                 receipts=records,
                 **self._deadlines(
                     b.policy, self.wal["attempt_start_mono_s"], self.wal["expiry"]
@@ -1165,13 +1174,27 @@ class RuntimeService:
             state = State(kind.value.removeprefix("TERMINAL_"))
             pending = self.release and self.on_terminal is not None
             if self.idle_guard:
+                allow_reuse = state in (State.SUCCEEDED, State.STOPPED) and bool(
+                    self.wal.get("allow_warm_reuse", self.body.policy.allow_warm_reuse)
+                )
+                policy_ttl = self.wal.get("idle_ttl_s", self.body.policy.idle_ttl_s)
+                eff_timeout: float | None = self.idle_watchdog_timeout_s
+                if policy_ttl is not None:
+                    if policy_ttl <= 0 or not self.idle_watchdog_timeout_s:
+                        allow_reuse = False
+                        eff_timeout = 0.0
+                    else:
+                        eff_timeout = min(
+                            float(policy_ttl) + self._idle_watchdog_margin_s,
+                            self.idle_watchdog_timeout_s,
+                        )
+                elif not self.idle_watchdog_timeout_s:
+                    allow_reuse = False
+                    eff_timeout = 0.0
                 releasing = self.idle_guard.terminal(
                     self.lease_epoch,
-                    retain=state in (State.SUCCEEDED, State.STOPPED)
-                    and self.wal.get(
-                        "allow_warm_reuse", self.body.policy.allow_warm_reuse
-                    ),
-                    idle_timeout_s=self.idle_watchdog_timeout_s,
+                    retain=allow_reuse,
+                    idle_timeout_s=eff_timeout,
                 )
                 pending = pending and releasing
             self._save(

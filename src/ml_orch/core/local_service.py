@@ -913,6 +913,17 @@ class LocalControlService(ControlService):
                 target,
                 l.startup_margin_s,
             )
+            unit = target.provider.capabilities().billing_unit
+            start = (
+                l.segment_started_at_s
+                if l.segment_started_at_s is not None
+                else l.acquired_at_s
+            )
+            elapsed = max(0.0, time.time() - start) if start is not None else 0.0
+            rate = 0.0 if unit is B.NONE else l.estimated_rate_per_hour
+            accrued = min(old, rate * (elapsed + 60.0) / 3600.0)
+            if not a.pending_policy and unit is not B.NONE and amount < accrued:
+                raise PolicyFrozenError("policy reduction below accrued spend")
             ambiguous = a.pending_policy_ambiguous or a.pending_policy is not None
             if not a.pending_policy:
                 with self.store.mutex("billing", target.billing_scope):
@@ -965,11 +976,18 @@ class LocalControlService(ControlService):
             reply.fence.require_current(fence)
             if reply.policy_rev != policy.policy_rev:
                 raise PolicyRevConflictError()
+            elapsed_after = (
+                max(0.0, time.time() - start) if start is not None else 0.0
+            )
+            committed_amount = max(
+                amount,
+                min(old, rate * (elapsed_after + 60.0) / 3600.0),
+            )
             self.store.save(
                 track=replace(t, policy=policy),
-                attempt=replace(cleared, reserved_budget=amount),
+                attempt=replace(cleared, reserved_budget=committed_amount),
                 lease=BudgetLedger._configure(
-                    l.with_cap(amount), replace(t, policy=policy), target
+                    l.with_cap(committed_amount), replace(t, policy=policy), target
                 ),
             )
             self.broker.changes(before)
@@ -1240,8 +1258,23 @@ class LocalControlService(ControlService):
                         self._launch(t.track_id)
                         return
                     with self.store.lock:
-                        current = self.store.data.leases[candidate.request_id]
-                        if current.state in (L.OCCUPIED, L.RECYCLING):
+                        d = self.store.data
+                        current = d.leases[candidate.request_id]
+                        head = next(
+                            (
+                                q
+                                for q in d.relay_queue
+                                if q.affinity_request_id == candidate.request_id
+                            ),
+                            None,
+                        )
+                        if current.state in (L.OCCUPIED, L.RECYCLING) or (
+                            current.state is L.IDLE
+                            and (
+                                current.lease_epoch != candidate.lease_epoch
+                                or (head is not None and head.attempt_id != a.attempt_id)
+                            )
+                        ):
                             return
                 if entry.allow_cold_fallback:
                     try:

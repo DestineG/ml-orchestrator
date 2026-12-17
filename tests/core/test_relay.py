@@ -622,3 +622,65 @@ def test_debit_clamps_roundoff(warm: Rig) -> None:
         s.store.commit(replace(d, billing_scopes={lease.billing_scope: scope}))
     s.ledger.record_billed_delta(lease.request_id, 0.1, observation_id="fraction")
     assert s.store.data.billing_scopes[lease.billing_scope].unattributed_cu == 0
+
+
+def test_update_policy_rejects_reduction_below_accrued_spend(warm: Rig) -> None:
+    warm.policy = replace(
+        warm.policy,
+        heartbeat_timeout_s=60,
+        authorized_duration_s=3600,
+        hard_deadline_s=7200,
+        max_cu=None,
+    )
+    first = warm.start()
+    s = warm.service
+    lease = s.list_leases()[0]
+    with s.store.lock:
+        d = s.store.data
+        aged = replace(
+            lease,
+            segment_started_at_s=time.time() - 3600.0,
+            acquired_at_s=time.time() - 3600.0,
+        )
+        s.store.commit(replace(d, leases={**d.leases, lease.request_id: aged}))
+    shorter = replace(
+        warm.policy,
+        heartbeat_timeout_s=10,
+        authorized_duration_s=30,
+        hard_deadline_s=60,
+        max_cu=None,
+    )
+    with pytest.raises(PolicyFrozenError):
+        s.update_policy(first.track_id, shorter)
+    attempt = s.store.current(first.track_id)[1]
+    assert attempt.reserved_budget == pytest.approx(lease.active_segment_cap)
+
+
+def test_dispatch_preserves_second_queued_relay_after_head_transient_error(
+    warm: Rig,
+) -> None:
+    s = warm.service
+    first = warm.start()
+    second = s.submit_experiment(
+        warm.spec, warm.policy, relay=replace(placement(first), idempotency_key="r2")
+    )
+    third = s.submit_experiment(
+        warm.spec, warm.policy, relay=replace(placement(first), idempotency_key="r3")
+    )
+    with patch.object(s, "_dispatch_relay_queue"):
+        finish(warm, first)
+    orig_claim = s._claim
+    calls = 0
+
+    def flaky_claim(*args: object) -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("transient billing outage")
+        return orig_claim(*args)  # type: ignore[arg-type]
+
+    with patch.object(s, "_claim", flaky_claim):
+        s._dispatch_relay_queue()
+    assert s.store.state(second.track_id).attempt_state is A.PENDING
+    assert s.store.state(third.track_id).attempt_state is A.PENDING
+    assert len(s.store.data.relay_queue) == 2

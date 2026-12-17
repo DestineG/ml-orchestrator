@@ -98,8 +98,11 @@ class IdleGuard:
             state = self._read(epoch)
             now = self.clock()
             if state["phase"] == "BUSY" and state.get("bound_fence") == fence.to_dict():
-                if now + backstop_s > state["backstop_deadline_s"]:
-                    self._save(state, backstop_deadline_s=now + backstop_s)
+                if (
+                    state.get("backstop_deadline_s") is None
+                    or now >= state["backstop_deadline_s"]
+                ):
+                    raise GenerationConflictError("lease expired")
                 return
             if (
                 fence.lease_id != self.lease_id

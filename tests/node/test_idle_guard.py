@@ -24,7 +24,7 @@ def test_rotation_and_job_lock(tmp_path: Path) -> None:
     guard.claim(0, F, 50)
     guard.claim(0, F, 60)
     guard.claim(0, F, 10)
-    assert json.loads(guard.path.read_bytes())["backstop_deadline_s"] == 160
+    assert json.loads(guard.path.read_bytes())["backstop_deadline_s"] == 150
     with pytest.raises(GenerationConflictError):
         guard.claim(0, replace(F, generation=2), 60)
     with pytest.raises(GenerationConflictError):
@@ -179,5 +179,43 @@ def test_failed_job_never_retained(tmp_path: Path) -> None:
         service.start_job(replace(req, body=body))
         wait(lambda: release.called)
         assert service.state.value == "FAILED" and not guard.status()[0]
+    finally:
+        service.close()
+
+
+def test_claim_replay_preserves_deadline_and_rejects_expired(tmp_path: Path) -> None:
+    now = 100.0
+    guard = IdleGuard(tmp_path, "lease", clock=lambda: now)
+    guard.arm(0, 100)
+    guard.claim(0, F, 50)
+    now = 140.0
+    guard.claim(0, F, 50)
+    assert json.loads(guard.path.read_bytes())["backstop_deadline_s"] == 150.0
+    now = 150.0
+    with pytest.raises(GenerationConflictError):
+        guard.claim(0, F, 50)
+
+
+def test_zero_ttl_successor_forces_immediate_release(tmp_path: Path) -> None:
+    proxy, _, req = setup_job(tmp_path, SUCCESS)
+    guard = IdleGuard(tmp_path / "guard", "lease")
+    guard.arm(0, 3720)
+    release = Mock()
+    service = RuntimeService(
+        tmp_path / "node",
+        proxy,
+        idle_guard=guard,
+        idle_watchdog_timeout_s=3720,
+        supports_self_release=True,
+        on_terminal=release,
+    )
+    try:
+        body = replace(
+            req.body,
+            policy=replace(req.body.policy, allow_warm_reuse=True, idle_ttl_s=0),
+        )
+        service.start_job(replace(req, body=body))
+        wait(lambda: release.called)
+        assert service.state.value == "SUCCEEDED" and not guard.status()[0]
     finally:
         service.close()
