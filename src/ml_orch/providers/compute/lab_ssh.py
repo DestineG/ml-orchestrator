@@ -97,18 +97,20 @@ _CAPS = ComputeCapabilities(
 # Send source on stdin. Only the constant "python3 -" crosses the SSH shell.
 # One exclusive file reserves the entire GPU set, so partial leases cannot occur.
 _REMOTE = r'''
-import base64, csv, fcntl, json, os, signal, shutil, socket, subprocess, tempfile, time, uuid
+import base64, csv, fcntl, hashlib, json, os, re, signal, shutil, socket, subprocess, tempfile, time, uuid
 from pathlib import Path
 
 host = q["host"]
-root = Path(os.path.expandvars(q["dir"])).expanduser().resolve() / host
-root.mkdir(mode=0o700, parents=True, exist_ok=True)
-os.chmod(root, 0o700)
 try:
     machine_id = Path("/etc/machine-id").read_text().strip()
 except OSError:
     machine_id = ""
 machine_id = machine_id or socket.gethostname()
+safe_mid = re.sub(r"[^a-zA-Z0-9_.-]+", "_", machine_id) or "host"
+root = Path(os.path.expandvars(q["dir"])).expanduser().resolve() / safe_mid
+root.mkdir(mode=0o700, parents=True, exist_ok=True)
+os.chmod(root, 0o700)
+ns = hashlib.sha256((machine_id + "\0" + str(root)).encode()).hexdigest()[:12]
 
 def probe(ids=()):
     cmd = ["nvidia-smi", "--query-gpu=index,uuid,name,memory.free,memory.total",
@@ -170,9 +172,9 @@ def allocate(slots):
         if len(ids) < hw["gpu_count"]:
             return {"hardware": "insufficient available GPUs"}
     key = uuid.uuid4().hex
-    slot = dict(lease_id=host + ":" + key, request_id=q["request"],
+    slot = dict(lease_id=host + ":" + ns + ":" + key, request_id=q["request"],
                 gpu_ids=ids[:hw["gpu_count"]], unit_name=None, host=host, machine_id=machine_id,
-                created_at_s=time.time(), isolation_required=hw["requires_cgroup_v2_isolation"])
+                ns=ns, created_at_s=time.time(), isolation_required=hw["requires_cgroup_v2_isolation"])
     save(root / (key + ".json"), slot)
     return slot
 
@@ -282,17 +284,44 @@ def stop(path, slot):
                 raise RuntimeError("unit stop failed")
     elif slot.get("pid"):
         marker = ("ML_ORCH_SLOT=" + slot["lease_id"]).encode()
-        # Supervisors and workers may start new sessions after the leader exits.
-        gone = (ProcessLookupError, FileNotFoundError, PermissionError)
+        # RuntimeService strips ML_ORCH_SLOT from child workload envs and JobSupervisor
+        # creates a new session. Snapshot /proc/<pid>/stat PPid edges so descendants of
+        # any tagged process are included in the kill set before signalling.
+        gone = (ProcessLookupError, FileNotFoundError)
+        children = {}
+        seeds = set()
         for proc in Path("/proc").glob("[0-9]*"):
             pid = int(proc.name)
             try:
-                if marker not in (proc / "environ").read_bytes().split(b"\0"):
-                    continue
-            except gone:
+                stat_text = (proc / "stat").read_text()
+                ppid = int(stat_text.rsplit(")", 1)[1].split()[1])
+                children.setdefault(ppid, []).append(pid)
+            except (OSError, IndexError, ValueError):
+                pass
+            try:
+                if marker in (proc / "environ").read_bytes().split(b"\0"):
+                    seeds.add(pid)
+            except (ProcessLookupError, FileNotFoundError, PermissionError):
+                continue
+        order = []
+        seen = set()
+        queue = list(seeds)
+        while queue:
+            pid = queue.pop(0)
+            if pid in seen:
+                continue
+            seen.add(pid)
+            order.append(pid)
+            queue.extend(children.get(pid, ()))
+        my_pid = os.getpid()
+        my_pgrp = getattr(os, "getpgrp", lambda: -1)()
+        for pid in reversed(order):
+            if pid == my_pid:
                 continue
             try:
-                os.killpg(os.getpgid(pid), signal.SIGKILL)
+                pgid = os.getpgid(pid)
+                if pgid != my_pgrp:
+                    os.killpg(pgid, signal.SIGKILL)
             except gone:
                 pass
             try:
@@ -305,14 +334,25 @@ def stop(path, slot):
 
 def main(lock):
     fcntl.flock(lock, fcntl.LOCK_EX)
+    expected_ns = q.get("expected_ns")
+    if expected_ns and expected_ns != ns:
+        return {"mismatch": "slot namespace or machine mismatch"}
+    lease_q = q.get("lease")
+    if isinstance(lease_q, str):
+        parts = lease_q.split(":")
+        if len(parts) == 3 and parts[1] != ns:
+            return {"mismatch": "lease machine or slot namespace mismatch"}
     slots = {}
     for path in root.iterdir():
         if path.suffix != ".json":
             continue
         slot = json.loads(path.read_text())
-        if slot.get("host") != host or slot.get("machine_id") != machine_id:
-            raise ValueError("reservation host or machine mismatch")
-        if uuid.UUID(hex=path.stem).hex != path.stem or slot["lease_id"] != host + ":" + path.stem:
+        if slot.get("machine_id") != machine_id:
+            raise ValueError("reservation machine mismatch")
+        if uuid.UUID(hex=path.stem).hex != path.stem:
+            raise ValueError("invalid reservation")
+        expected_suffix = ":" + ns + ":" + path.stem
+        if not slot.get("lease_id", "").endswith(expected_suffix):
             raise ValueError("invalid reservation")
         slots[path] = slot
     op = q["op"]
@@ -321,7 +361,7 @@ def main(lock):
     if op == "acquire":
         return allocate(slots.values())
     for path, slot in slots.items():
-        if slot["lease_id"] != q["lease"]:
+        if slot["lease_id"] != lease_q:
             continue
         if slot.get("pending") and op in ("bootstrap", "inspect", "release"):
             recover_pending(path, slot)
@@ -347,7 +387,14 @@ def _run(
     argv: list[str], source: str, timeout: int
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        argv, check=False, input=source, text=True, capture_output=True, timeout=timeout
+        argv,
+        check=False,
+        input=source,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        timeout=timeout,
     )
 
 
@@ -411,6 +458,7 @@ class LabSSHProvider:
         self._wait = wait_for_bind
         self._lock = threading.RLock()
         self._tunnels: dict[str, list[subprocess.Popen[bytes]]] = {}
+        self._expected_ns: str | None = None
 
     def capabilities(self) -> ComputeCapabilities:
         return _CAPS
@@ -441,7 +489,20 @@ class LabSSHProvider:
             path.write_text("\n".join(lines) + "\n", encoding="utf-8")
             yield ["ssh", "-F", str(path)]
 
-    def _rpc(self, op: str, *, timeout: int = 120, **kwargs: object) -> Any:
+    def _record_ns(self, lease_id: str) -> None:
+        parts = lease_id.split(":")
+        if len(parts) == 3 and parts[1]:
+            with self._lock:
+                self._expected_ns = parts[1]
+
+    def _rpc_with_target(
+        self, op: str, *, timeout: int = 120, **kwargs: object
+    ) -> tuple[Any, tuple[str, int]]:
+        lease = kwargs.get("lease")
+        if isinstance(lease, str):
+            self._record_ns(lease)
+        with self._lock:
+            expected_ns = self._expected_ns
         q = dict(
             op=op,
             host=self.host.name,
@@ -450,6 +511,7 @@ class LabSSHProvider:
             ratio=self.host.free_vram_min_ratio,
             memory=self.host.memory_max_bytes,
             allow_unsafe_setsid_fallback=self._allow_unsafe_setsid_fallback,
+            expected_ns=expected_ns,
             **kwargs,
         )
         data = base64.b64encode(json.dumps(q).encode()).decode()
@@ -479,8 +541,20 @@ class LabSSHProvider:
                 raise error("invalid SSH response") from exc
             if isinstance(value, dict) and "hardware" in value:
                 raise HardwareIncompatibleError(value["hardware"])
-            return value
+            if isinstance(value, dict) and "mismatch" in value:
+                raise error(value["mismatch"])
+            if isinstance(value, dict) and isinstance(value.get("lease_id"), str):
+                self._record_ns(value["lease_id"])
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, dict) and isinstance(item.get("lease_id"), str):
+                        self._record_ns(item["lease_id"])
+                        break
+            return value, target
         raise error(f"SSH unavailable for {self.account_id}")
+
+    def _rpc(self, op: str, *, timeout: int = 120, **kwargs: object) -> Any:
+        return self._rpc_with_target(op, timeout=timeout, **kwargs)[0]
 
     def acquire(self, request_id: str, hw_req: HardwareRequirement) -> LeaseDescriptor:
         return _descriptor(
@@ -542,11 +616,13 @@ class LabSSHProvider:
             if len(tunnels) >= _LIMIT:
                 raise RuntimeError("429: lease tunnel limit reached")
             try:
-                if not self._rpc("exists", lease=lease_id):
+                exists, preferred = self._rpc_with_target("exists", lease=lease_id)
+                if not exists:
                     raise ConnectionError("lease absent")
             except TargetUnavailableError as exc:
                 raise ConnectionError(str(exc)) from exc
-            for target in self._targets():
+            targets = [preferred, *(t for t in self._targets() if t != preferred)]
+            for target in targets:
                 with socket.socket() as sock:
                     sock.bind(("127.0.0.1", 0))
                     port = sock.getsockname()[1]

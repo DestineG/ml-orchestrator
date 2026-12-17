@@ -664,3 +664,44 @@ def test_anonymous_stop_with_cached_alias(tmp_path: Path) -> None:
     assert cli.calls[-1] == [BINARY, "stop", "-s", ENDPOINT]
     cli.sessions = f"[?] {ENDPOINT}"
     assert cli.provider.inspect(alias).state is State.UNKNOWN
+
+
+def test_fresh_endpoint_with_name_only_inventory_is_unknown(tmp_path: Path) -> None:
+    cli = FakeCLI(tmp_path)
+    cli.sessions = "mlorch-abcdef0123456789"
+    fresh = ColabProvider(
+        runner=cli.run, spawner=cli.spawn, colab_bin=BINARY, key_path=cli.key
+    )
+    assert fresh.inspect(ENDPOINT).state is State.UNKNOWN
+    with pytest.raises(ConnectionError, match="Name-only Colab session"):
+        fresh.release(ENDPOINT)
+
+
+def test_self_release_rejects_non_rfc1918_and_bootstrap_uses_posix_paths(
+    tmp_path: Path,
+) -> None:
+    from ml_orch.contracts.storage import StorageProxyPolicy
+
+    for bad in ("0.0.0.0:8011", "192.0.2.1:8011", "240.0.0.1:8011", "169.254.169.254:80"):
+        env_file = tmp_path / "environ"
+        env_file.write_bytes(f"TBE_RUNTIME_ADDR={bad}\0".encode())
+        assert not colab_self_release(env_file)
+
+    policy = StorageProxyPolicy("gdrive", "{attempt_id}", ("/content/work",), "tracks/x")
+    cfg = colab_node_bootstrap_config(
+        root_folder_id="folder",
+        policy=policy,
+        credentials_file=Path("/tmp/creds.json"),
+        state_dir=Path("/content/ml-orch"),
+        port=8080,
+    )
+    assert cfg.env["ML_ORCH_STATE_DIR"] == "/content/ml-orch"
+    assert cfg.env["ML_ORCH_DRIVE_FILE"] == "/tmp/creds.json"
+    for bad_port in (0, 65536, True):
+        with pytest.raises(ValueError, match="invalid port"):
+            colab_node_bootstrap_config(
+                root_folder_id="folder",
+                policy=policy,
+                credentials_json="{}",
+                port=bad_port,
+            )

@@ -324,7 +324,7 @@ class GoogleDriveBackend:
         ):
             raise ValueError("Invalid Drive object URI")
         metadata: dict[str, object] = {
-            "name": uri.rsplit("/", 1)[-1],
+            "name": uri.rsplit("/", 1)[-1] or uri,
             "description": uri,
             "parents": [self.namespace_id],
             "appProperties": {
@@ -486,9 +486,21 @@ class GoogleDriveBackend:
             incomplete |= bool(page.get("incompleteSearch"))
             for item in page.get("files", []):
                 if not isinstance(item, dict):
+                    incomplete = True
+                    continue
+                props = item.get("appProperties")
+                managed = isinstance(props, dict) and (
+                    props.get("ml_orch_managed") == "1"
+                    or bool(props.get("ml_orch_uri"))
+                )
+                if not managed:
                     continue
                 uri = _extract_uri(item)
-                if uri and uri.startswith(prefix):
+                if not uri:
+                    # A corrupt managed description could belong to this prefix.
+                    incomplete = True
+                    continue
+                if uri.startswith(prefix):
                     try:
                         items.append(
                             ListedObject(
@@ -502,6 +514,7 @@ class GoogleDriveBackend:
                             )
                         )
                     except (KeyError, TypeError, ValueError):
+                        incomplete = True
                         continue
             token = page.get("nextPageToken")
             if not token:

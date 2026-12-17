@@ -578,7 +578,9 @@ def test_corrupt_metadata(drive: Drive, field: str) -> None:
     target[field] = "broken"
     with pytest.raises(StorageIntegrityError):
         store.head(bad.object_id)
-    assert [obj.object_id for obj in store.list("").items] == [good.object_id]
+    listed = store.list("")
+    assert [obj.object_id for obj in listed.items] == [good.object_id]
+    assert listed.incomplete_search is True
 
 
 def test_listing_guard(drive: Drive) -> None:
@@ -587,7 +589,9 @@ def test_listing_guard(drive: Drive) -> None:
     for desc in descriptions:
         ref = store.put_file(__file__, "ok")
         drive.files[ref.object_id]["description"] = desc
-    assert [obj.uri for obj in store.list("").items] == ["ok"]
+    listed = store.list("")
+    assert [obj.uri for obj in listed.items] == ["ok"]
+    assert listed.incomplete_search is True
     drive.repeat_token = True
     with pytest.raises(OSError, match="Repeated Drive pageToken"):
         store.list("")

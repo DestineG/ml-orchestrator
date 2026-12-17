@@ -48,9 +48,21 @@ BOTH = FREE + f"1, GPU-b, {MODEL}, 24562, 24564\n"
 BUSY = FREE + f"1, GPU-b, {MODEL}, 8384, 24564\n"
 
 
+def _local_safe_mid() -> str:
+    import re
+
+    try:
+        mid = Path("/etc/machine-id").read_text().strip()
+    except OSError:
+        mid = ""
+    mid = mid or socket.gethostname()
+    return re.sub(r"[^a-zA-Z0-9_.-]+", "_", mid) or "host"
+
+
 class Remote:
     def __init__(self, root: Path):
-        self.root = root / "545server4"
+        self.base_root = root
+        self.root = root / _local_safe_mid()
         self.apps = ""
         self.states = "loaded\nactive\n"
         self.launch_rc = 0
@@ -242,7 +254,7 @@ def test_busy_gpu_and_scoped_release(lab: Remote) -> None:
     )
     provider.bootstrap(lease.lease_id, cfg)
     cmd = lab.commands[-1]
-    unit = "ml-orch-" + lease.lease_id.split(":")[1] + ".service"
+    unit = "ml-orch-" + lease.lease_id.rsplit(":", 1)[1] + ".service"
     assert cmd[:4] == ["systemd-run", "--user", "--unit=" + unit, "--collect"]
     assert "--property=MemoryMax=1073741824" in cmd
     assert "$(touch BAD)" not in " ".join(cmd)
@@ -324,7 +336,8 @@ def test_fallback_force_cleanup(lab: Remote) -> None:
     assert "HostName 106.15.239.166\nPort 2204" in lab.configs[1]
     assert provider.connect(key, 8080) == f"http://127.0.0.1:{lab.tunnels[-1].port}"
     provider.connect(key, 8080, force=True)
-    assert len(lab.tunnels) == 4
+    # Preferred reachable fallback target is reused directly without wasted primary binds.
+    assert len(lab.tunnels) == 2
     assert all(t.terminate.called for t in lab.tunnels[:-1])
     assert not lab.tunnels[-1].terminate.called
     provider.release(key)
@@ -392,7 +405,8 @@ def test_detached_fallback(lab: Remote) -> None:
     script = lab.root / "parent.py"
     script.write_text("""
 import os, subprocess, sys
-child = subprocess.Popen(["sleep", "30"], start_new_session=True)
+clean_env = {k: v for k, v in os.environ.items() if k != "ML_ORCH_SLOT"}
+child = subprocess.Popen(["sleep", "30"], start_new_session=True, env=clean_env)
 with open(sys.argv[1], "w") as out:
     print(child.pid, os.environ["ML_ORCH_ISOLATION_MODE"], file=out)
 child.wait()
@@ -501,24 +515,58 @@ def test_reused_pid_is_not_signalled(lab: Remote) -> None:
     assert not path.exists()
 
 
-def test_permission_errors_do_not_stop_marker_scan(lab: Remote) -> None:
+def test_signal_permission_error_preserves_slot_and_descendants_killed(
+    lab: Remote,
+) -> None:
     provider = lab.provider(unsafe=True)
     key = provider.acquire("cpu", CPU).lease_id
     path = next(lab.root.glob("*.json"))
     path.write_text(json.dumps(dict(json.loads(path.read_text()), pid=123)))
+    # Simulate seed 123 (tagged) -> child 124 (stripped env) where signalling fails
+    stat_by_pid = {
+        "123": "123 (python3) S 1 123 123",
+        "124": "124 (worker) S 123 124 124",
+    }
+    orig_read_text = Path.read_text
+
+    def _read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self.name == "stat" and self.parent.name in stat_by_pid:
+            return stat_by_pid[self.parent.name]
+        return orig_read_text(self, *args, **kwargs)
+
     with (
+        patch.object(Path, "glob", return_value=[Path("/proc/123"), Path("/proc/124")]),
+        patch.object(Path, "read_text", _read_text),
         patch.object(
-            Path, "glob", return_value=[Path(f"/proc/{i}") for i in range(123, 126)]
+            Path,
+            "read_bytes",
+            side_effect=[f"ML_ORCH_SLOT={key}\0".encode(), b"PATH=/usr/bin\0"],
         ),
-        patch.object(Path, "read_bytes", return_value=f"ML_ORCH_SLOT={key}\0".encode()),
         patch("signal.SIGKILL", 9, create=True),
-        patch("os.getpgid", create=True, side_effect=[PermissionError, 124, 125]),
-        patch("os.killpg", create=True, side_effect=[PermissionError, None]) as group,
-        patch("os.kill", side_effect=[PermissionError, None, None]) as kill,
+        patch("os.getpgid", create=True, side_effect=[124, 123]),
+        patch("os.killpg", create=True, side_effect=[PermissionError]),
+        pytest.raises(TargetUnavailableError),
+    ):
+        provider.release(key)
+    assert path.exists()
+
+    # Now succeed: both stripped-env child 124 and tagged seed 123 are killed leaves-first
+    with (
+        patch.object(Path, "glob", return_value=[Path("/proc/123"), Path("/proc/124")]),
+        patch.object(Path, "read_text", _read_text),
+        patch.object(
+            Path,
+            "read_bytes",
+            side_effect=[f"ML_ORCH_SLOT={key}\0".encode(), b"PATH=/usr/bin\0"],
+        ),
+        patch("signal.SIGKILL", 9, create=True),
+        patch("os.getpgid", create=True, side_effect=[124, 123]),
+        patch("os.killpg", create=True) as group,
+        patch("os.kill") as kill,
     ):
         assert provider.release(key)
-        assert [call.args[0] for call in group.call_args_list] == [124, 125]
-        assert [call.args[0] for call in kill.call_args_list] == [123, 124, 125]
+        assert [call.args[0] for call in group.call_args_list] == [124, 123]
+        assert [call.args[0] for call in kill.call_args_list] == [124, 123]
     assert not path.exists()
 
 
@@ -536,26 +584,44 @@ def test_atomic_save_failure(lab: Remote) -> None:
     assert provider.list() == [lease]
 
 
-@pytest.mark.parametrize("field", ["machine_id", "host"])
-def test_host_namespaces_and_binding(lab: Remote, field: str) -> None:
+def test_host_aliases_share_machine_locks_and_reject_namespace_drift(
+    lab: Remote, tmp_path: Path
+) -> None:
     a, b = lab.provider(), lab.provider(name="second")
-    first, second = a.acquire("same", GPU), b.acquire("same", GPU)
-    assert first.gpu_ids == second.gpu_ids
-    assert a.list() == [first] and b.list() == [second]
-    assert (lab.root.parent / "second" / ".mutex").is_file()
+    first = a.acquire("req-a", GPU)
+    second = b.acquire("req-b", GPU)
+    # Two aliases pointing at the same physical machine share GPU locks (no double allocation)
+    assert first.gpu_ids == ("0",) and second.gpu_ids == ("1",)
+    assert {lease.lease_id for lease in a.list()} == {first.lease_id, second.lease_id}
     if sys.platform == "linux":
         assert lab.root.stat().st_mode & 0o777 == 0o700
-    path = next(lab.root.glob("*.json"))
+
+    # Changing slot_dir (or connecting to an alternate empty machine) MUST NOT report ABSENT
+    alt = lab.provider(slot_dir=str(tmp_path / "other_slots"))
+    assert alt.inspect(first.lease_id).state is ProviderInstanceState.UNKNOWN
+    with pytest.raises(AllocationAmbiguousError):
+        alt.list()
+    with pytest.raises(TargetUnavailableError):
+        alt.release(first.lease_id)
+
+    # Corrupting persisted machine_id blocks listing, inspect, and release
+    path = next(
+        p
+        for p in lab.root.glob("*.json")
+        if json.loads(p.read_text())["lease_id"] == first.lease_id
+    )
     slot = json.loads(path.read_text())
-    assert slot["machine_id"]
-    slot[field] = "foreign"
+    orig_mid = slot["machine_id"]
+    slot["machine_id"] = "foreign"
     path.write_text(json.dumps(slot))
     with pytest.raises(AllocationAmbiguousError):
         a.list()
     assert a.inspect(first.lease_id).state is ProviderInstanceState.UNKNOWN
     with pytest.raises(TargetUnavailableError):
         a.release(first.lease_id)
-    assert path.exists() and b.release(second.lease_id)
+    slot["machine_id"] = orig_mid
+    path.write_text(json.dumps(slot))
+    assert a.release(first.lease_id) and b.release(second.lease_id)
 
 
 @pytest.mark.parametrize(

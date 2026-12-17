@@ -92,6 +92,14 @@ class _NoRedirect(HTTPRedirectHandler):
         raise HTTPError(req.full_url, code, msg, headers, fp)
 
 
+_SELF_RELEASE_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+
+
 def colab_self_release(
     environ_path: Path = Path("/proc/1/environ"), timeout_s: float = 10.0
 ) -> bool:
@@ -99,16 +107,16 @@ def colab_self_release(
     if not addr or not re.fullmatch(r"[0-9.]+:[0-9]{1,5}", addr):
         return False
     try:
-        host, port = addr.split(":")
+        host, port_s = addr.split(":")
+        port = int(port_s)
         ip = ipaddress.ip_address(host)
         if not (
-            1 <= int(port) <= 65535
+            1 <= port <= 65535
             and ip.version == 4
-            and (ip.is_private or ip.is_loopback)
-            and not ip.is_link_local
+            and any(ip in net for net in _SELF_RELEASE_NETS)
         ):
             return False
-        req = Request(f"http://{addr}/unassign", method="POST")
+        req = Request(f"http://{ip}:{port}/unassign", method="POST")
         with build_opener(ProxyHandler({}), _NoRedirect()).open(
             req, timeout=timeout_s
         ) as response:
@@ -403,6 +411,10 @@ class ColabProvider:
             not name for name, _ in rows.values()
         ):
             raise ConnectionError("Anonymous Colab session may still be active")
+        if lease_id.startswith("m-s-") and any(
+            not ep.startswith("m-s-") for ep in rows
+        ):
+            raise ConnectionError("Name-only Colab session may still be active")
         return None
 
     def _descriptor(
@@ -639,16 +651,19 @@ def colab_node_bootstrap_config(
     """
     if (credentials_json is None) == (credentials_file is None):
         raise ValueError("provide exactly one OAuth credential source")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("invalid port")
     env = {
         "ML_ORCH_DRIVE_FOLDER": root_folder_id,
         "ML_ORCH_STORAGE_POLICY": policy.to_json().decode(),
-        "ML_ORCH_STATE_DIR": str(state_dir),
+        "ML_ORCH_STATE_DIR": state_dir.as_posix(),
         "ML_ORCH_PORT": str(port),
     }
     if credentials_json is not None:
         env["ML_ORCH_DRIVE_JSON"] = credentials_json
     else:
-        env["ML_ORCH_DRIVE_FILE"] = str(credentials_file)
+        assert credentials_file is not None
+        env["ML_ORCH_DRIVE_FILE"] = credentials_file.as_posix()
     return NodeBootstrapConfig(
         ("python3", "-m", "ml_orch.providers.compute.colab"), env
     )
@@ -666,7 +681,8 @@ def run_colab_node() -> None:
     filename = os.environ.pop("ML_ORCH_DRIVE_FILE", None)
     if filename:
         path = Path(filename)
-        with path.open("rb") as stream:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as stream:
             mode = os.fstat(stream.fileno()).st_mode
             if not stat.S_ISREG(mode) or stat.S_IMODE(mode) != 0o600:
                 raise PermissionError("OAuth file must be a regular 0600 file")
