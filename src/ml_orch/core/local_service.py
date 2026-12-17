@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterable
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
@@ -131,6 +132,8 @@ class LocalControlService(ControlService):
                         for k, l in d.leases.items()
                     },
                 )
+            if key in self._targets:
+                raise ValueError("target already registered")
             old = d.targets.get(key)
             if old:
                 if (
@@ -392,29 +395,35 @@ class LocalControlService(ControlService):
                 self.store.save(lease=l.transition(L.ALLOCATION_UNKNOWN))
                 self.broker.changes(before)
                 return self.reconcile_track(key)
-            l = replace(l, acquire_sent=True)
-            self.store.save(lease=l)
-            try:
-                desc = target.provider.acquire(l.request_id, t.spec.hardware)
-                if desc.request_id != l.request_id:
-                    raise GenerationConflictError()
-            except (
-                UnsupportedCapabilityError,
-                HardwareIncompatibleError,
-                BudgetExceededError,
-            ) as exc:
-                self.store.save(
-                    lease=l.transition(L.RELEASE_PENDING).transition(L.RELEASED),
-                    attempt=replace(a, state=A.FAILED, error_signature=str(exc)),
-                )
-                self.broker.changes(before)
-                raise
-            except (OSError, MlOrchError, RuntimeError, ValueError):
-                self.store.save(lease=l.transition(L.ALLOCATION_UNKNOWN))
-                self.broker.changes(before)
-                return self.store.state(key)
-            l = replace(l.transition(L.BOOTSTRAPPING), descriptor=desc)
-            self.store.save(lease=l)
+            with self.store.request_os_lock(l.request_id):
+                l = replace(l, acquire_sent=True)
+                self.store.save(lease=l)
+                try:
+                    desc = target.provider.acquire(l.request_id, t.spec.hardware)
+                    if desc.request_id != l.request_id:
+                        raise GenerationConflictError()
+                except (
+                    UnsupportedCapabilityError,
+                    HardwareIncompatibleError,
+                    BudgetExceededError,
+                ) as exc:
+                    self.store.save(
+                        lease=l.transition(L.RELEASE_PENDING).transition(L.RELEASED),
+                        attempt=replace(a, state=A.FAILED, error_signature=str(exc)),
+                    )
+                    self.broker.changes(before)
+                    raise
+                except (OSError, MlOrchError, RuntimeError, ValueError):
+                    self.store.save(lease=l.transition(L.ALLOCATION_UNKNOWN))
+                    self.broker.changes(before)
+                    return self.store.state(key)
+                l = replace(l.transition(L.BOOTSTRAPPING), descriptor=desc)
+                try:
+                    self.store.save(lease=l)
+                except GenerationConflictError:
+                    with suppress(OSError, MlOrchError, RuntimeError):
+                        target.provider.release(desc.lease_id)
+                    raise
             self.broker.changes(before)
             before = self.store.state(key)
         fence = a.fence(l)

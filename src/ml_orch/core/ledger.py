@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import sys
@@ -265,6 +266,30 @@ class ControlStateStore:
     def mutex(self, kind: str, key: str) -> RLock:
         with _mutex_guard:
             return _operation_locks.setdefault((self.path, kind, key), RLock())
+
+    @contextmanager
+    def request_os_lock(self, request_id: str) -> Iterator[None]:
+        """Serialize acquire() and reconcile_allocation() for one request across OS processes."""
+        with self.mutex("req-os", request_id):
+            lock_dir = self.path.parent / "locks"
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            lock_path = (
+                lock_dir
+                / f"req_{hashlib.sha256(request_id.encode()).hexdigest()}.lock"
+            )
+            with lock_path.open("a+b") as handle:
+                handle.seek(0)
+                if sys.platform == "win32":
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                else:
+                    fcntl.flock(handle, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    if sys.platform == "win32":
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(handle, fcntl.LOCK_UN)
 
     @contextmanager
     def track_lock(self, key: str) -> Iterator[None]:

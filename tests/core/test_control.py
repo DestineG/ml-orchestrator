@@ -1201,3 +1201,55 @@ def test_normalized_result_paths(rig: Rig) -> None:
     normalized = rig.storage.add(report.uri, WorkloadResult({}, ("./model",)).to_json())
     rig.storage.publish(state, replace(doc, artifacts=(normalized, model)))
     assert rig.service.reconcile_track(state.track_id).attempt_state is A.SUCCEEDED
+
+
+def test_reject_live_target_replacement_and_identity_mismatch(tmp_path: Path) -> None:
+    class AccountProvider(MockComputeProvider):
+        def __init__(self, account_id: str) -> None:
+            super().__init__(balance=10)
+            self.account_id = account_id
+
+    p1 = AccountProvider("acct-a")
+    p2 = AccountProvider("acct-b")
+    s1 = MemoryStorage()
+    ctl = LocalControlService(
+        state_dir=tmp_path / "ctl",
+        targets=[ExecutionTarget("t1", p1, s1)],
+    )
+    with pytest.raises(ValueError, match="already registered"):
+        ctl.add_target(ExecutionTarget("t1", p1, s1))
+    # Restart with a different account under the same target_id must be rejected.
+    ctl2 = LocalControlService(state_dir=tmp_path / "ctl", targets=[])
+    with pytest.raises(ValueError, match="mismatch"):
+        ctl2.add_target(ExecutionTarget("t1", p2, s1))
+
+
+def test_late_acquire_superseded_releases_lease(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orig_acquire = rig.provider.acquire
+    released: list[str] = []
+    orig_release = rig.provider.release
+
+    def track_release(lease_id: str) -> bool:
+        released.append(lease_id)
+        return orig_release(lease_id)
+
+    def superseded_acquire(
+        request_id: str, hw: HardwareRequirement
+    ) -> LeaseDescriptor:
+        desc = orig_acquire(request_id, hw)
+        # Simulate another writer superseding the WAL before save commits.
+        with rig.service.store.lock:
+            d = rig.service.store.data
+            l = d.leases[request_id]
+            settled = l.transition(L.RELEASE_PENDING).transition(L.RELEASED)
+            rig.service.store.commit(replace(d, leases={**d.leases, request_id: settled}))
+        return desc
+
+    monkeypatch.setattr(rig.provider, "acquire", superseded_acquire)
+    monkeypatch.setattr(rig.provider, "release", track_release)
+    with pytest.raises(GenerationConflictError, match="stale track"):
+        rig.service.submit_experiment(rig.spec, rig.policy)
+    assert len(released) == 1
+    assert rig.provider.active_assignments == 0

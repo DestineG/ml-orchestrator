@@ -70,13 +70,13 @@ class HttpRuntimeClient(api.RuntimeServiceClient):
                 raw = reply.read(api.MAX_HTTP_PAYLOAD_BYTES + 1)
         except HTTPError as exc:
             with exc:
-                if exc.code in (400, 422):
-                    raise InvalidRequestError(f"HTTP {exc.code}") from exc
                 try:
                     error = ErrorResponse.from_json(
                         exc.read(api.MAX_HTTP_PAYLOAD_BYTES + 1)
                     )
                 except ValueError:
+                    if exc.code in (400, 422):
+                        raise InvalidRequestError(f"HTTP {exc.code}") from exc
                     if 400 <= exc.code < 500:
                         raise ValueError(f"HTTP {exc.code}") from exc
                     raise ConnectionError(f"unexpected HTTP {exc.code}") from exc

@@ -92,7 +92,10 @@ class Reconciler:
         self.broker = broker
 
     def reconcile_allocation(self, request_id: str) -> LeaseRecord:
-        with self.store.request_lock(request_id):
+        with (
+            self.store.request_lock(request_id),
+            self.store.request_os_lock(request_id),
+        ):
             with self.store.lock:
                 lease = self.store.data.leases[request_id]
             provider = self.resolver.resolve(lease.target_id).provider
@@ -358,7 +361,12 @@ class Reconciler:
                     t,
                     latest_manifest_ref=ref,
                     result=doc.artifacts if state is A.SUCCEEDED else (),
-                    resume_anchor=anchor or t.resume_anchor,
+                    resume_anchor=anchor
+                    or (
+                        t.resume_anchor
+                        if a.checkpoint_seq < doc.seq
+                        else a.resume_from
+                    ),
                 )
                 a = replace(a, terminal=doc, error_signature=doc.error_signature)
             else:

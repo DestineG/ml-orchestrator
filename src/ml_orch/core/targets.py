@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
 from ml_orch.contracts import Message, Name
@@ -39,13 +40,27 @@ class ExecutionTarget:
     def __post_init__(self) -> None:
         caps = self.provider.capabilities()
         if not self.billing_scope:
+            acct = getattr(self.provider, "account_id", None)
+            suffix = f":{acct}" if isinstance(acct, str) and acct else ""
             object.__setattr__(
-                self, "billing_scope", f"{caps.provider_name}:{caps.billing_unit.value}"
+                self,
+                "billing_scope",
+                f"{caps.provider_name}:{caps.billing_unit.value}{suffix}",
             )
         if not self.storage_namespace_id:
-            object.__setattr__(
-                self, "storage_namespace_id", self.storage.capabilities().backend_name
+            backend = self.storage.capabilities().backend_name
+            inner = getattr(self.storage, "backend", None)
+            root = getattr(self.storage, "root", None) or getattr(inner, "root", None)
+            ns = getattr(self.storage, "namespace_id", None) or getattr(
+                inner, "namespace_id", None
             )
+            if isinstance(ns, str) and ns:
+                default_ns = f"{backend}:{ns}"
+            elif isinstance(root, (str, Path)):
+                default_ns = f"{backend}:{Path(root).resolve().as_posix()}"
+            else:
+                default_ns = backend
+            object.__setattr__(self, "storage_namespace_id", default_ns)
         if (
             any(
                 not math.isfinite(v) or v < 0
