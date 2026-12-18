@@ -4,7 +4,14 @@ from .advisor import (
     RoutingRecommendation,
     TargetProfile,
 )
+from .grants import (
+    BudgetGrant,
+    GrantExceededError,
+    check_grant_admission,
+    grant_available,
+)
 from .local_service import LocalControlService as LocalControlService
+from .snapshot import read_cluster_snapshot
 from .targets import ExecutionTarget, TargetRecord, TargetResolver
 from .workflow import (
     WORKFLOW_WAL_SCHEMA_VERSION,
@@ -30,7 +37,9 @@ __all__ = [
     "ArtifactBinding",
     "ArtifactBridgeReceipt",
     "ArtifactSource",
+    "BudgetGrant",
     "ExecutionTarget",
+    "GrantExceededError",
     "InputSlot",
     "LocalControlService",
     "NodeState",
@@ -48,4 +57,7 @@ __all__ = [
     "WorkflowSpec",
     "WorkflowState",
     "WorkflowStatus",
+    "check_grant_admission",
+    "grant_available",
+    "read_cluster_snapshot",
 ]

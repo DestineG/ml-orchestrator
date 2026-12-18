@@ -6,7 +6,6 @@ import hashlib
 import json
 import math
 import os
-import sys
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -15,11 +14,6 @@ from pathlib import Path
 from threading import RLock, get_ident, local
 from uuid import uuid4
 from weakref import WeakValueDictionary
-
-if sys.platform == "win32":
-    import msvcrt
-else:
-    import fcntl
 
 from ml_orch.contracts import (
     Amount,
@@ -55,6 +49,8 @@ from ml_orch.contracts.spec_policy import (
 )
 from ml_orch.contracts.storage import ManifestDocument, ObjectRef
 
+from ._locks import exclusive_file_lock
+from .grants import BudgetGrant, check_grant_admission, grant_available
 from .state_machines import AttemptStateMachine, LeaseStateMachine
 from .targets import ExecutionTarget, TargetRecord
 
@@ -117,6 +113,7 @@ class LeaseRecord(Message):
     segment_started_at_s: Amount | None = None
     hardware_profile: HardwareRequirement | None = None
     cached_digests: tuple[Digest, ...] = ()
+    grant_id: Name | None = None
 
     def with_cap(self, cap: float) -> LeaseRecord:
         return replace(
@@ -224,6 +221,8 @@ class TrackRecord(Message):
     target_id: Name = "default"
     spent_cu: Amount = 0
     spent_usd: Amount = 0
+    grant_id: Name | None = None
+    workflow_id: Name | None = None
 
     @property
     def input_digests(self) -> tuple[str, ...]:
@@ -268,6 +267,21 @@ class Journal(Message):
     schema_version: Positive = WAL_SCHEMA_VERSION
     relay_queue: tuple[RelayQueueEntry, ...] = ()
     relay_receipts: Mapping[HeaderToken, RelayReceipt] = field(default_factory=dict)
+    grants: Mapping[Name, BudgetGrant] = field(default_factory=dict)
+
+    def debit(self, lease: LeaseRecord, cost: float) -> Journal:
+        if not lease.grant_id or cost <= 0:
+            return self
+        grant = self.grants.get(lease.grant_id)
+        if grant is None:
+            return self
+        return replace(
+            self,
+            grants={
+                **self.grants,
+                grant.grant_id: replace(grant, spent=grant.spent + cost),
+            },
+        )
 
     def enroll(self, track: TrackRecord, attempt: AttemptRecord) -> Journal:
         if (
@@ -314,6 +328,7 @@ class _LegacyJournal(Message):
     last_account_balance: float | None
     safety_buffer: Amount
     unattributed_cu: Amount
+    grants: Mapping[Name, BudgetGrant] = field(default_factory=dict)
 
     def migrate(self) -> Journal:
         # Earlier controllers credited aggregate drops without lease evidence.
@@ -332,6 +347,7 @@ class _LegacyJournal(Message):
             {k: replace(l, billed_since_reserve=0) for k, l in self.leases.items()},
             self.generations,
             billing_scopes=scopes,
+            grants=self.grants,
         )
 
 
@@ -488,22 +504,16 @@ class ControlStateStore:
             if self._locked:
                 yield
                 return
-            with self.path.with_suffix(".lock").open("a+b") as handle:
-                handle.seek(0)
-                if sys.platform == "win32":
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-                else:
-                    fcntl.flock(handle, fcntl.LOCK_EX)
+            with (
+                self.path.with_suffix(".lock").open("a+b") as handle,
+                exclusive_file_lock(handle),
+            ):
                 try:
                     self.data = self._load()
                     self._locked = True
                     yield
                 finally:
                     self._locked = False
-                    if sys.platform == "win32":
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                    else:
-                        fcntl.flock(handle, fcntl.LOCK_UN)
 
     def commit(self, image: Journal) -> None:
         with self._mutex:
@@ -548,22 +558,13 @@ class ControlStateStore:
             lock_path = (
                 lock_dir / f"req_{hashlib.sha256(request_id.encode()).hexdigest()}.lock"
             )
-            with lock_path.open("a+b") as handle:
-                handle.seek(0)
-                if sys.platform == "win32":
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-                else:
-                    fcntl.flock(handle, fcntl.LOCK_EX)
+            with lock_path.open("a+b") as handle, exclusive_file_lock(handle):
                 next_held = held | {request_id}
                 self._operation.req_locks = next_held
                 try:
                     yield
                 finally:
                     self._operation.req_locks = held
-                    if sys.platform == "win32":
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                    else:
-                        fcntl.flock(handle, fcntl.LOCK_UN)
 
     @contextmanager
     def track_lock(self, key: str) -> Iterator[None]:
@@ -627,6 +628,20 @@ class ControlStateStore:
     ) -> None:
         with self.lock:
             d = self.data
+            # A grant can be revoked while the provider is recycling. Reject
+            # publication so the reconciler takes its normal release path.
+            if (
+                lease
+                and lease.grant_id
+                and lease.state is LeaseState.IDLE
+                and lease.idle_until_s is not None
+            ):
+                grant = d.grants[lease.grant_id]
+                if grant.revoked or grant.expires_at_s <= time.time():
+                    raise GenerationConflictError("grant no longer permits idle hold")
+                lease = replace(
+                    lease, idle_until_s=min(lease.idle_until_s, grant.expires_at_s)
+                )
             # Direct releases (including launch failures) close in the same WAL
             # image as the terminal state. Unallocated attempts have no paid time.
             if (
@@ -638,13 +653,23 @@ class ControlStateStore:
                 and AttemptStateMachine.is_terminal(attempt.state)
                 and not attempt.segment_closed
             ):
-                track, attempt, _ = _finalize_segment(
+                track, attempt, cost = _finalize_segment(
                     track or d.tracks[attempt.track_id],
                     attempt,
                     lease,
                     d.billing_scopes[lease.billing_scope].billing_unit,
                     time.time(),
                 )
+                d = d.debit(lease, cost)
+            if (
+                lease
+                and lease.grant_id
+                and lease.state is LeaseState.RELEASED
+                and lease.hold_started_at_s is not None
+                and d.leases[lease.request_id].state is not LeaseState.RELEASED
+            ):
+                elapsed = max(0.0, time.time() - lease.hold_started_at_s)
+                d = d.debit(lease, elapsed * lease.estimated_rate_per_hour / 3600)
             if track:
                 d = replace(d, tracks={**d.tracks, track.track_id: track})
             if attempt:
@@ -748,6 +773,37 @@ class BudgetLedger:
     def update_account(self, snapshot: BillingSnapshot) -> None:
         self.record_billed_delta(None, 0, snapshot=snapshot)
 
+    def check_grant(
+        self,
+        d: Journal,
+        track: TrackRecord,
+        target: ExecutionTarget,
+        amount: float,
+        *,
+        workflow_id: str | None = None,
+        is_resume: bool = False,
+        warm: bool = False,
+        exclude_request_id: str | None = None,
+    ) -> None:
+        if (
+            track.grant_id is None
+            or d.billing_scopes[self.billing_scope].billing_unit is BillingUnit.NONE
+        ):
+            return
+        check_grant_admission(
+            d.grants.get(track.grant_id),
+            d.leases.values(),
+            billing_scope=self.billing_scope,
+            target_id=target.target_id,
+            supports_native_deadline=target.provider.capabilities().supports_native_deadline,
+            needed_amount=amount,
+            duration_s=track.policy.hard_deadline_s,
+            workflow_id=workflow_id if workflow_id is not None else track.workflow_id,
+            is_resume=is_resume,
+            requires_warm_reuse=warm,
+            exclude_request_id=exclude_request_id,
+        )
+
     def reserve(
         self,
         request_id: str,
@@ -758,6 +814,8 @@ class BudgetLedger:
         attempt: AttemptRecord | None = None,
         startup_margin_s: float = 0,
         target: ExecutionTarget | None = None,
+        workflow_id: str | None = None,
+        is_resume: bool = False,
     ) -> LeaseRecord:
         with self.store.lock:
             d = self.store.data
@@ -786,6 +844,7 @@ class BudgetLedger:
                     not track
                     or not attempt
                     or not target
+                    or target.target_id != track.target_id
                     or target.billing_scope != self.billing_scope
                 ):
                     raise GenerationConflictError()
@@ -799,6 +858,16 @@ class BudgetLedger:
                     >= target.max_active_leases
                 ):
                     raise TargetUnavailableError("lease limit reached")
+                self.check_grant(
+                    d,
+                    track,
+                    target,
+                    amount,
+                    workflow_id=workflow_id,
+                    is_resume=is_resume,
+                )
+                if scope and scope.billing_unit is not BillingUnit.NONE:
+                    lease = replace(lease, grant_id=track.grant_id)
                 self.check_cap(track, amount)
                 lease = self._configure(lease, track, target)
                 d = self._assign(d, track, attempt, lease, amount)
@@ -866,6 +935,9 @@ class BudgetLedger:
         attempt: AttemptRecord,
         target: ExecutionTarget,
         seg_amount: float,
+        *,
+        workflow_id: str | None = None,
+        is_resume: bool = False,
     ) -> LeaseRecord:
         with self.store.lock:
             d = self.store.data
@@ -873,6 +945,7 @@ class BudgetLedger:
             if (
                 d.leases[lease.request_id] != lease
                 or lease.state is not LeaseState.IDLE
+                or target.target_id != track.target_id
                 or lease.target_id != track.target_id
                 or lease.billing_scope != self.billing_scope
                 or lease.idle_until_s is None
@@ -899,6 +972,17 @@ class BudgetLedger:
                 else lease.estimated_rate_per_hour
             )
             burn = rate * max(0.0, now - start) / 3600.0
+            d = d.debit(lease, burn)
+            self.check_grant(
+                d,
+                track,
+                target,
+                seg_amount,
+                workflow_id=workflow_id,
+                is_resume=is_resume,
+                warm=True,
+                exclude_request_id=lease.request_id,
+            )
             realized = lease.realized_unsettled + max(
                 0.0, burn - lease.billed_since_reserve
             )
@@ -908,6 +992,9 @@ class BudgetLedger:
                 self._configure(lease.transition(LeaseState.OCCUPIED), track, target),
                 owner_attempt_id=attempt.attempt_id,
                 owner_track_id=track.track_id,
+                grant_id=track.grant_id
+                if scope.billing_unit is not BillingUnit.NONE
+                else None,
                 segment_started_at_s=now,
                 hold_started_at_s=None,
                 realized_unsettled=realized,
@@ -935,6 +1022,7 @@ class BudgetLedger:
             unit = scope.billing_unit
             rate = 0.0 if unit is BillingUnit.NONE else lease.estimated_rate_per_hour
             track, attempt, cost = _finalize_segment(track, attempt, lease, unit, now)
+            d = d.debit(lease, cost)
             hold = (
                 rate
                 * (
@@ -969,7 +1057,20 @@ class BudgetLedger:
             leases = {**d.leases, lease.request_id: closed}
             scope = self._settle(scope, leases)
             closed = leases[lease.request_id]
-            if self.available + lease.reserved_remaining < closed.reserved_remaining:
+            grant = d.grants.get(lease.grant_id) if lease.grant_id else None
+            if (
+                self.available + lease.reserved_remaining < closed.reserved_remaining
+                or (
+                    grant
+                    and (
+                        grant.revoked
+                        or not grant.allow_warm_reuse
+                        or now >= grant.expires_at_s
+                        or grant_available(grant, d.leases.values(), lease.request_id)
+                        < closed.reserved_remaining
+                    )
+                )
+            ):
                 # Keep the authorized reservation until absence is confirmed.
                 closed = lease.transition(LeaseState.RELEASE_PENDING)
                 leases = {**d.leases, lease.request_id: closed}

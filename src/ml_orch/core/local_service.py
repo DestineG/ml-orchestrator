@@ -47,6 +47,7 @@ from ml_orch.contracts.spec_policy import (
 from ml_orch.contracts.storage import ObjectRef, StorageBackend
 
 from .broker import HttpBroker, InvalidRequestError
+from .grants import BudgetGrant
 from .ledger import (
     AttemptRecord,
     BillingScopeState,
@@ -73,6 +74,8 @@ class LocalControlService(ControlService):
         *,
         targets: Iterable[ExecutionTarget] | None = None,
         startup_margin_s: float = 0,
+        target_input_resolver: Callable[[ExperimentSpec, ExecutionTarget], Inputs]
+        | None = None,
         input_resolver: Callable[[ExperimentSpec], Inputs] | None = None,
         bootstrap_config: NodeBootstrapConfig | None = None,
         remote_port: int = 8080,
@@ -101,6 +104,7 @@ class LocalControlService(ControlService):
             raise ValueError("broker must share provider and state store")
         self.broker.resolver = self
         self.reconciler = Reconciler(self, self.store, self.broker)
+        self.target_input_resolver = target_input_resolver
         self.input_resolver = input_resolver
         self._inputs: dict[tuple[str, str], Inputs] = {}
         self.bootstrap_config = bootstrap_config or NodeBootstrapConfig(
@@ -264,6 +268,99 @@ class LocalControlService(ControlService):
                 raise ValueError("inactive target")
             return self.resolve(target_id)
 
+    def create_grant(
+        self,
+        grant: BudgetGrant | None = None,
+        *,
+        billing_scope: str | None = None,
+        max_spend: float | None = None,
+        expires_at_s: float | None = None,
+        grant_id: str | None = None,
+        allowed_targets: tuple[str, ...] = (),
+        allow_warm_reuse: bool = True,
+        allow_resume: bool = True,
+        max_single_job_spend: float | None = None,
+        bound_workflow_id: str | None = None,
+        acknowledged_best_effort_stop: bool = False,
+        note: str | None = None,
+    ) -> BudgetGrant:
+        if grant is None:
+            if billing_scope is None or max_spend is None or expires_at_s is None:
+                raise ValueError("scope, amount and expiration required")
+            grant = BudgetGrant(
+                grant_id if grant_id is not None else uuid4().hex,
+                billing_scope,
+                max_spend,
+                expires_at_s,
+                allowed_targets,
+                allow_warm_reuse=allow_warm_reuse,
+                allow_resume=allow_resume,
+                max_single_job_spend=max_single_job_spend,
+                bound_workflow_id=bound_workflow_id,
+                acknowledged_best_effort_stop=acknowledged_best_effort_stop,
+                created_at_s=time.time(),
+                note=note,
+            )
+        with self.store.lock:
+            d = self.store.data
+            if grant.grant_id in d.grants:
+                raise ValueError("duplicate grant")
+            self.store.commit(replace(d, grants={**d.grants, grant.grant_id: grant}))
+        return grant
+
+    def get_grant(self, grant_id: str) -> BudgetGrant:
+        with self.store.lock:
+            return self.store.data.grants[grant_id]
+
+    def list_grants(self) -> list[BudgetGrant]:
+        with self.store.lock:
+            return list(self.store.data.grants.values())
+
+    def list_tracks(self, target_id: str | None = None) -> list[TrackRecord]:
+        with self.store.lock:
+            return [
+                t
+                for t in self.store.data.tracks.values()
+                if target_id is None or t.target_id == target_id
+            ]
+
+    def list_billing_scopes(self) -> dict[str, BillingScopeState]:
+        with self.store.lock:
+            return dict(self.store.data.billing_scopes)
+
+    def revoke_grant(self, grant_id: str, *, stop_active: bool = False) -> BudgetGrant:
+        with self.store.lock:
+            d = self.store.data
+            grant = replace(d.grants[grant_id], revoked=True)
+            pending = {
+                key: lease.transition(L.RELEASE_PENDING)
+                for key, lease in d.leases.items()
+                if lease.grant_id == grant_id and lease.state is L.IDLE
+            }
+            self.store.commit(
+                replace(
+                    d,
+                    grants={**d.grants, grant_id: grant},
+                    leases={**d.leases, **pending},
+                )
+            )
+        for key in pending:
+            self.reconciler.release(key)
+        if stop_active:
+            for t in d.tracks.values():
+                if (
+                    t.grant_id == grant_id
+                    and d.targets[t.target_id].billing_unit is not B.NONE
+                ):
+                    with self.store.track_lock(t.track_id):
+                        current, attempt, _ = self.store.snapshot(t.track_id)
+                        if (
+                            current.attempt_id == t.attempt_id
+                            and not AttemptStateMachine.is_terminal(attempt.state)
+                        ):
+                            self.stop_experiment(t.track_id)
+        return self.get_grant(grant_id)
+
     def list_leases(self, target_id: str | None = None) -> list[LeaseRecord]:
         with self.store.lock:
             return [
@@ -381,6 +478,16 @@ class LocalControlService(ControlService):
             raise BudgetExceededError("budget cannot fund the hard deadline")
         return cap
 
+    def _resolve_inputs(self, target: ExecutionTarget, spec: ExperimentSpec) -> Inputs:
+        binding = (target.target_id, spec.compute_spec_sha256())
+        if binding in self._inputs:
+            return self._inputs[binding]
+        if self.target_input_resolver:
+            return self.target_input_resolver(spec, target)
+        if self.input_resolver:
+            return self.input_resolver(spec)
+        raise KeyError(binding)
+
     def submit_experiment(
         self,
         spec: ExperimentSpec,
@@ -388,9 +495,17 @@ class LocalControlService(ControlService):
         *,
         target_id: str | None = None,
         relay: RelayPlacement | None = None,
+        grant_id: str | None = None,
     ) -> TrackState:
         digest = self._digest(
-            relay, ["submit", spec.to_dict(), policy.to_dict(), target_id]
+            relay,
+            [
+                "submit",
+                spec.to_dict(),
+                policy.to_dict(),
+                target_id,
+                *([grant_id] if grant_id is not None else []),
+            ],
         )
         if relay:
             replay = self._replay(relay, digest)
@@ -398,17 +513,18 @@ class LocalControlService(ControlService):
                 return replay
             target_id = self._affinity_target(relay, target_id)
         target = self._active(target_id)
-        binding = (target.target_id, spec.compute_spec_sha256())
-        inputs = self._inputs.get(binding)
-        if inputs is None:
-            if not self.input_resolver:
-                raise KeyError(binding)
-            inputs = self.input_resolver(spec)
+        inputs = self._resolve_inputs(target, spec)
         key = uuid4().hex
         with self.store.track_lock(key):
             started = self._begin(
                 TrackRecord(
-                    key, spec, policy, uuid4().hex, *inputs, target_id=target.target_id
+                    key,
+                    spec,
+                    policy,
+                    uuid4().hex,
+                    *inputs,
+                    target_id=target.target_id,
+                    grant_id=grant_id,
                 ),
                 relay,
                 digest,
@@ -425,10 +541,19 @@ class LocalControlService(ControlService):
         policy: ExperimentPolicy,
         inputs: Inputs,
         relay: RelayPlacement | None = None,
+        workflow_id: str | None = None,
+        grant_id: str | None = None,
     ) -> TrackState:
         """Enroll a durable workflow intent using the regular admission path."""
         track = TrackRecord(
-            track_id, spec, policy, attempt_id, *inputs, target_id=target_id
+            track_id,
+            spec,
+            policy,
+            attempt_id,
+            *inputs,
+            target_id=target_id,
+            grant_id=grant_id,
+            workflow_id=workflow_id,
         )
         with self.store.track_lock(track_id):
             with self.store.lock:
@@ -627,6 +752,8 @@ class LocalControlService(ControlService):
                 attempt=a,
                 target=target,
                 startup_margin_s=target.startup_margin_s,
+                workflow_id=t.workflow_id,
+                is_resume=a.generation > 1,
             )
         self.broker.emit(key, E.LEASE_STATE_CHANGED, L.ALLOCATING.value)
         self.broker.emit(key, E.ATTEMPT_STATE_CHANGED, A.PENDING.value)
@@ -972,6 +1099,23 @@ class LocalControlService(ControlService):
                         self._refresh(target)
                     with self.store.lock:
                         l = self.store.data.leases[l.request_id]
+                        if (
+                            l.grant_id
+                            and unit is not B.NONE
+                            and (
+                                amount > old
+                                or policy.hard_deadline_s > t.policy.hard_deadline_s
+                            )
+                        ):
+                            self.ledger.for_scope(l.billing_scope).check_grant(
+                                self.store.data,
+                                replace(t, policy=policy, grant_id=l.grant_id),
+                                target,
+                                amount,
+                                exclude_request_id=l.request_id,
+                                is_resume=a.generation > 1,
+                                warm=l.lease_epoch > 0,
+                            )
                         if amount > old and self.ledger.for_scope(
                             l.billing_scope
                         ).available < max(0.0, amount - l.active_segment_cap):
@@ -1017,9 +1161,7 @@ class LocalControlService(ControlService):
             reply.fence.require_current(fence)
             if reply.policy_rev != policy.policy_rev:
                 raise PolicyRevConflictError()
-            elapsed_after = (
-                max(0.0, time.time() - start) if start is not None else 0.0
-            )
+            elapsed_after = max(0.0, time.time() - start) if start is not None else 0.0
             committed_amount = max(
                 amount,
                 min(old, rate * (elapsed_after + 60.0) / 3600.0),
@@ -1090,9 +1232,17 @@ class LocalControlService(ControlService):
         allow_restart_from_scratch: bool = False,
         target_id: str | None = None,
         relay: RelayPlacement | None = None,
+        grant_id: str | None = None,
     ) -> TrackState:
         digest = self._digest(
-            relay, ["resume", track_id, allow_restart_from_scratch, target_id]
+            relay,
+            [
+                "resume",
+                track_id,
+                allow_restart_from_scratch,
+                target_id,
+                *([grant_id] if grant_id is not None else []),
+            ],
         )
         with self.store.track_lock(track_id):
             if relay:
@@ -1148,6 +1298,7 @@ class LocalControlService(ControlService):
                     latest_manifest_ref=None,
                     result=(),
                     target_id=destination.target_id,
+                    grant_id=t.grant_id if grant_id is None else grant_id,
                 ),
                 relay,
                 digest,
@@ -1230,7 +1381,13 @@ class LocalControlService(ControlService):
                 if head and head.attempt_id != a.attempt_id:
                     return False
                 self.ledger.for_scope(l.billing_scope).bind_attempt_to_lease(
-                    current, t, a, target, amount
+                    current,
+                    t,
+                    a,
+                    target,
+                    amount,
+                    workflow_id=t.workflow_id,
+                    is_resume=a.generation > 1,
                 )
         return True
 
@@ -1322,7 +1479,9 @@ class LocalControlService(ControlService):
                             current.state is L.IDLE
                             and (
                                 current.lease_epoch != candidate.lease_epoch
-                                or (head is not None and head.attempt_id != a.attempt_id)
+                                or (
+                                    head is not None and head.attempt_id != a.attempt_id
+                                )
                             )
                         ):
                             return

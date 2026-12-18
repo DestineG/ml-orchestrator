@@ -1,0 +1,233 @@
+from __future__ import annotations
+
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+
+import pytest
+from test_control import Rig, extra_target
+from test_control import rig as rig  # noqa: PLC0414
+from test_relay import finish, placement
+from test_relay import warm as warm  # noqa: PLC0414
+
+from ml_orch.contracts.enums import LeaseState as L
+from ml_orch.core import (
+    BudgetGrant,
+    GrantExceededError,
+    LocalControlService,
+    RightSizingAdvisor,
+    WorkflowEngine,
+    WorkflowNode,
+    WorkflowSpec,
+    check_grant_admission,
+    grant_available,
+)
+from ml_orch.core.ledger import _LegacyJournal
+
+
+def envelope(r: Rig) -> BudgetGrant:
+    return BudgetGrant(
+        "g",
+        r.service.resolve("default").billing_scope,
+        6.1,
+        time.time() + 1000,
+        acknowledged_best_effort_stop=True,
+    )
+
+
+@pytest.mark.parametrize("field", ["max_spend", "expires_at_s"])
+@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf")])
+def test_invalid_amounts(field, value):
+    with pytest.raises(ValueError):
+        replace(BudgetGrant("g", "b", 1, 2), **{field: value})
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"revoked": True},
+        {"billing_scope": "other"},
+        {"allowed_targets": ("other",)},
+        {"bound_workflow_id": "other"},
+        {"acknowledged_best_effort_stop": False},
+        {"expires_at_s": 1},
+        {"expires_at_s": time.time() + 50},
+        {"max_single_job_spend": 5},
+        {"max_spend": 5},
+    ],
+)
+def test_paid_admission(rig: Rig, changes):
+    s = rig.service
+    s.create_grant(replace(envelope(rig), **changes))
+    with pytest.raises(GrantExceededError):
+        s.submit_experiment(rig.spec, rig.policy, grant_id="g")
+    assert not s.list_leases() and not rig.provider.acquire_calls
+
+
+def test_hops_and_updates(rig: Rig):
+    s = rig.service
+    s.create_grant(replace(envelope(rig), allow_resume=False))
+    for hop in range(3):
+        state = s.submit_experiment(rig.spec, rig.policy, grant_id="g")
+        with pytest.raises(GrantExceededError):
+            s.update_policy(state.track_id, replace(rig.policy, max_cu=7))
+        with pytest.raises(GrantExceededError):
+            s.update_policy(state.track_id, replace(rig.policy, hard_deadline_s=2000))
+        assert finish(rig, state).lease_state is L.RELEASE_PENDING
+        assert s.reconcile_track(state.track_id).lease_state is L.RELEASED
+        g = s.get_grant("g")
+        assert (
+            0 < g.spent < 0.1
+            and grant_available(g, s.list_leases()) == g.max_spend - g.spent
+        )
+        with pytest.raises(GrantExceededError):
+            s.resume_experiment(state.track_id, allow_restart_from_scratch=True)
+    assert len(s.list_tracks("default")) == 3 and rig.reload().get_grant("g") == g
+
+
+def test_competing_reservations(rig: Rig):
+    s = rig.service
+    s.create_grant(
+        billing_scope=envelope(rig).billing_scope,
+        max_spend=3,
+        grant_id="g",
+        expires_at_s=time.time() + 1000,
+        acknowledged_best_effort_stop=True,
+    )
+
+    def submit(service):
+        try:
+            service.submit_experiment(
+                rig.spec, replace(rig.policy, max_cu=2), grant_id="g"
+            )
+            return True
+        except GrantExceededError:
+            return False
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sum(pool.map(submit, [s, rig.reload()])) == 1
+    assert len(s.list_tracks()) == 1
+
+
+def test_warm_chain(warm: Rig):
+    s = warm.service
+    s.create_grant(envelope(warm))
+    a = s.submit_experiment(warm.spec, warm.policy, grant_id="g")
+    b = s.submit_experiment(warm.spec, warm.policy, relay=placement(a), grant_id="g")
+    finish(warm, a)
+    running = s.get_experiment_state(b.track_id)
+    assert running.lease_id == a.lease_id
+    finish(warm, running)
+    (idle,) = s.list_leases()
+    assert idle.state is L.IDLE
+    s.store.save(lease=replace(idle, hold_started_at_s=time.time() - 120))
+    before = s.get_grant("g").spent
+    c = s.submit_experiment(warm.spec, warm.policy, grant_id="g")
+    assert c.lease_id == a.lease_id and s.get_grant("g").spent >= before + 120 / 3600
+    finish(warm, c)
+    assert s.revoke_grant("g").revoked
+    assert s.list_leases()[0].state is L.RELEASED
+
+
+@pytest.mark.parametrize("mode", ["revoked", "exhausted", "forbidden"])
+def test_no_idle_hold(warm: Rig, mode):
+    s = warm.service
+    g = replace(envelope(warm), allow_warm_reuse=mode != "forbidden")
+    if mode == "exhausted":
+        warm.policy = replace(warm.policy, max_cu=0.1)
+        g = replace(g, max_spend=0.1)
+    s.create_grant(g)
+    state = s.submit_experiment(warm.spec, warm.policy, grant_id="g")
+    if mode == "revoked":
+        s.revoke_grant("g")
+    finish(warm, state)
+    assert s.list_leases()[0].state in (L.RELEASE_PENDING, L.RELEASED)
+    assert not warm.provider.recycle_calls and s.get_grant("g").spent > 0
+    if mode == "forbidden":
+        with pytest.raises(GrantExceededError):
+            check_grant_admission(
+                g,
+                [],
+                billing_scope=g.billing_scope,
+                target_id="default",
+                supports_native_deadline=True,
+                needed_amount=1,
+                duration_s=1,
+                requires_warm_reuse=True,
+            )
+
+
+def test_revoke_active(rig: Rig):
+    s = rig.service
+    s.create_grant(envelope(rig))
+    s.submit_experiment(rig.spec, rig.policy, grant_id="g")
+    s.revoke_grant("g", stop_active=True)
+    assert rig.stops
+
+
+def test_workflow_and_advisor(rig: Rig):
+    s = rig.service
+    s.add_target(extra_target(rig, "free", free=True))
+    advisor = RightSizingAdvisor(s)
+    engine = WorkflowEngine(s, advisor=advisor)
+    node = WorkflowNode("job", rig.spec, rig.policy, candidate_targets=("default",))
+    wf = engine.submit_workflow(WorkflowSpec((node,), grant_id="g"))
+    s.create_grant(replace(envelope(rig), bound_workflow_id=wf.workflow_id))
+    args = (rig.spec, rig.policy, ["default", "free"])
+    assert advisor.rank_targets(*args, grant_id="g") == ["free"]
+    assert advisor.rank_targets(*args, grant_id="g", workflow_id=wf.workflow_id) == [
+        "free",
+        "default",
+    ]
+    engine.tick_workflow(wf.workflow_id)
+    (track,) = s.list_tracks()
+    assert track.grant_id == "g" and track.workflow_id == wf.workflow_id
+    s.revoke_grant("g")
+    free = s.submit_experiment(rig.spec, rig.policy, target_id="free", grant_id="g")
+    assert s.store.current(free.track_id)[2].grant_id is None
+    assert s.get_grant("g").spent == 0
+
+
+def test_target_inputs(rig: Rig):
+    seen = []
+
+    def resolve(spec, target):
+        seen.append(target.storage_namespace_id)
+        return rig.code, (), None
+
+    s = LocalControlService(
+        state_dir=rig.path / "targets",
+        targets=[
+            replace(extra_target(rig, k), storage_namespace_id=k) for k in ("a", "b")
+        ],
+        input_resolver=lambda spec: pytest.fail("legacy resolver called"),
+        target_input_resolver=resolve,
+    )
+    s.submit_experiment(rig.spec, rig.policy, target_id="a")
+    engine = WorkflowEngine(s)
+    wf = engine.submit_workflow(
+        WorkflowSpec((WorkflowNode("job", rig.spec, rig.policy, target_id="b"),))
+    )
+    engine.tick_workflow(wf.workflow_id)
+    assert seen == ["a", "b"]
+
+
+def test_revoke_during_recycle(warm: Rig):
+    s = warm.service
+    s.create_grant(envelope(warm))
+    state = s.submit_experiment(warm.spec, warm.policy, grant_id="g")
+    reset = warm.provider.recycle_hook
+
+    def revoke(key, config):
+        reset(key, config)
+        s.revoke_grant("g")
+
+    warm.provider.recycle_hook = revoke
+    finish(warm, state)
+    assert s.get_grant("g").revoked and s.list_leases()[0].state is L.RELEASED
+
+
+def test_legacy_grants_retained(rig: Rig):
+    g = envelope(rig)
+    legacy = _LegacyJournal({}, {}, {}, {}, None, None, None, 0, 0, grants={"g": g})
+    assert _LegacyJournal.from_json(legacy.to_json()).migrate().grants == {"g": g}

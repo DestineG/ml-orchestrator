@@ -17,6 +17,7 @@ from ml_orch.contracts.errors import (
 )
 from ml_orch.contracts.spec_policy import ExperimentPolicy, ExperimentSpec
 
+from .grants import GrantExceededError, check_grant_admission
 from .ledger import AttemptRecord, Journal
 from .local_service import LocalControlService
 
@@ -161,6 +162,8 @@ class RightSizingAdvisor:
         usage: _Usage,
         namespace: str | None = None,
         unavailable: set[str] | None = None,
+        grant_id: str | None = None,
+        workflow_id: str | None = None,
     ) -> dict[str, float]:
         if usage.unknown_capacity:
             return {}
@@ -231,6 +234,22 @@ class RightSizingAdvisor:
                 hours = (policy.hard_deadline_s + target.startup_margin_s) / 3600.0
                 if cap is not None and (cap <= 0 or effective_rate * hours > cap):
                     continue
+                if grant_id is not None:
+                    try:
+                        check_grant_admission(
+                            data.grants.get(grant_id),
+                            data.leases.values(),
+                            billing_scope=record.billing_scope,
+                            target_id=key,
+                            supports_native_deadline=caps.supports_native_deadline,
+                            needed_amount=cap
+                            if cap is not None
+                            else effective_rate * hours,
+                            duration_s=policy.hard_deadline_s,
+                            workflow_id=workflow_id,
+                        )
+                    except GrantExceededError:
+                        continue
             rates[key] = rate
         return rates
 
@@ -255,12 +274,21 @@ class RightSizingAdvisor:
         *,
         history_track_ids: Sequence[str] = (),
         unavailable: set[str] | None = None,
+        grant_id: str | None = None,
+        workflow_id: str | None = None,
     ) -> list[str]:
         with self.service.store.lock:
             data = self.service.store.data
         usage = self._history(data, spec, history_track_ids)
         rates = self._rates(
-            data, spec, policy, candidate_targets, usage, unavailable=unavailable
+            data,
+            spec,
+            policy,
+            candidate_targets,
+            usage,
+            unavailable=unavailable,
+            grant_id=grant_id,
+            workflow_id=workflow_id,
         )
         return self._rank(data, rates, candidate_targets)
 

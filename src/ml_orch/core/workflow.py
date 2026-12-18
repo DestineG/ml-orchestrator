@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import re
-import sys
 import time
 from collections import deque
 from collections.abc import Iterator, Mapping
@@ -17,11 +16,6 @@ from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from threading import get_ident
 from uuid import uuid4
-
-if sys.platform == "win32":
-    import msvcrt
-else:
-    import fcntl
 
 from ml_orch.contracts import (
     Amount,
@@ -49,6 +43,7 @@ from ml_orch.contracts.errors import (
 from ml_orch.contracts.spec_policy import ExperimentPolicy, ExperimentSpec
 from ml_orch.contracts.storage import ObjectRef, StorageBackend
 
+from ._locks import exclusive_file_lock
 from .advisor import RightSizingAdvisor
 from .local_service import LocalControlService
 from .targets import ExecutionTarget
@@ -131,6 +126,7 @@ class WorkflowNode(Message):
 class WorkflowSpec(Message):
     nodes: tuple[WorkflowNode, ...]
     name: Name | None = None
+    grant_id: Name | None = None
 
 
 @dataclass(frozen=True)
@@ -312,29 +308,22 @@ class WorkflowEngine:
     @contextmanager
     def _locked(self) -> Iterator[None]:
         # Only load or commit the journal here. Provider and storage I/O run outside.
-        with self._mutex, self.path.with_suffix(".lock").open("a+b") as handle:
-            handle.seek(0)
-            if sys.platform == "win32":
-                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        with (
+            self._mutex,
+            self.path.with_suffix(".lock").open("a+b") as handle,
+            exclusive_file_lock(handle),
+        ):
+            if self.path.exists():
+                raw = self.path.read_bytes()
+                journal = WorkflowJournal.from_json(raw)
+                if journal.schema_version != WORKFLOW_WAL_SCHEMA_VERSION or set(
+                    json.loads(raw)
+                ) != {f.name for f in fields(journal)}:
+                    raise ValueError("unsupported or incomplete workflow WAL")
+                self._journal = journal
             else:
-                fcntl.flock(handle, fcntl.LOCK_EX)
-            try:
-                if self.path.exists():
-                    raw = self.path.read_bytes()
-                    journal = WorkflowJournal.from_json(raw)
-                    if journal.schema_version != WORKFLOW_WAL_SCHEMA_VERSION or set(
-                        json.loads(raw)
-                    ) != {f.name for f in fields(journal)}:
-                        raise ValueError("unsupported or incomplete workflow WAL")
-                    self._journal = journal
-                else:
-                    self._journal = WorkflowJournal()
-                yield
-            finally:
-                if sys.platform == "win32":
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    fcntl.flock(handle, fcntl.LOCK_UN)
+                self._journal = WorkflowJournal()
+            yield
 
     def _commit(self, journal: WorkflowJournal) -> None:
         tmp = self.path.with_suffix(f".{os.getpid()}.{get_ident()}.{uuid4().hex}.tmp")
@@ -359,30 +348,16 @@ class WorkflowEngine:
         locks_dir = self.path.parent / "locks"
         locks_dir.mkdir(parents=True, exist_ok=True)
         lock_file = locks_dir / (
-            "wf_" + hashlib.sha256(workflow_id.encode("utf-8")).hexdigest()[:32] + ".lock"
+            "wf_"
+            + hashlib.sha256(workflow_id.encode("utf-8")).hexdigest()[:32]
+            + ".lock"
         )
         with (
             self.service.store.mutex(str(self.path), workflow_id),
             lock_file.open("a+b") as handle,
+            exclusive_file_lock(handle),
         ):
-            handle.seek(0)
-            if sys.platform == "win32":
-                while True:
-                    try:
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                        break
-                    except OSError:
-                        time.sleep(0.01)
-            else:
-                fcntl.flock(handle, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                if sys.platform == "win32":
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    fcntl.flock(handle, fcntl.LOCK_UN)
+            yield
 
     def _save(
         self, wf: WorkflowState, nodes: Mapping[str, NodeState], *, stop: bool = False
@@ -424,7 +399,10 @@ class WorkflowEngine:
             receipts = dict(self._journal.receipts)
             key = uuid4().hex
             if idempotency_key is not None:
-                digest = hashlib.sha256(canonical_json(spec.to_dict())).hexdigest()
+                payload = spec.to_dict()
+                if spec.grant_id is None:
+                    payload.pop("grant_id")
+                digest = hashlib.sha256(canonical_json(payload)).hexdigest()
                 prior = receipts.get(idempotency_key)
                 if prior:
                     if prior.digest != digest:
@@ -587,11 +565,7 @@ class WorkflowEngine:
     ) -> Submission:
         target = self.service.resolve(key)
         spec = node.spec
-        inputs = self.service._inputs.get((key, spec.compute_spec_sha256()))
-        if inputs is None:
-            if not self.service.input_resolver:
-                raise ValueError("missing workflow inputs")
-            inputs = self.service.input_resolver(spec)
+        inputs = self.service._resolve_inputs(target, spec)
         code, datasets, weights = inputs
         for binding in node.bindings:
             parent = nodes[binding.from_node]
@@ -662,6 +636,8 @@ class WorkflowEngine:
                         intent.initial_weights_ref,
                     ),
                     relay=intent.relay,
+                    grant_id=wf.spec.grant_id,
+                    workflow_id=wf.workflow_id,
                 )
             except (MlOrchError, OSError, ValueError, KeyError) as exc:
                 enrolled = self._enrolled(intent)
@@ -743,6 +719,8 @@ class WorkflowEngine:
                     candidates,
                     history_track_ids=node.history_track_ids,
                     unavailable=unavailable,
+                    grant_id=wf.spec.grant_id,
+                    workflow_id=wf.workflow_id,
                 )
             if parent and parent in candidates:
                 candidates.remove(parent)
