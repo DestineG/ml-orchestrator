@@ -36,4 +36,5 @@ Select `545` in job.json for the lab. For Colab select `colab`, request the desi
 - [Workflows, grants and retries](docs/guide/workflows_and_grants.md)
 - [Monitoring, recovery and cleanup](docs/guide/operations_and_cleanup.md)
 - [Adapter development](docs/guide/authoring_adapters.md)
+- [Multi-agent team orchestration reference](docs/guide/team_orchestration.md)
 - [Agent skill](docs/agent/SKILL.md), also available through `ml-orch agent-skill`
