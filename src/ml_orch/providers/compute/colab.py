@@ -24,6 +24,13 @@ from typing import IO, Protocol
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from ml_orch.bootstrap.pyz import (
+    REMOTE_CACHE,
+    BootstrapMode,
+    RuntimeBundle,
+    bundle_chunks,
+    launch_bundle,
+)
 from ml_orch.contracts.compute import (
     AllocationCapabilities,
     BillingSnapshot,
@@ -252,7 +259,7 @@ env["ML_ORCH_LEASE_TAG"] = {lease}
 env["ML_ORCH_CACHE_DIR"] = os.path.join(env.get("ML_ORCH_STATE_DIR","/content/ml-orch"),"cache","inputs")
 {prepare}
 with open('/tmp/ml-orch-node.log','ab') as log:
-    p=subprocess.Popen(cmd,env={**os.environ,**env},cwd=cwd,start_new_session=True,
+    p=subprocess.Popen(cmd,env={{**os.environ,**env}},cwd=cwd,start_new_session=True,
         stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
 try:
     sys.exit(p.wait(timeout=1))
@@ -261,7 +268,7 @@ except subprocess.TimeoutExpired:
 """
 
 
-_RECYCLE = r"""
+_ROTATION_LOCK = r"""
 import fcntl,re,shutil,signal,time
 from pathlib import Path
 lease = env["ML_ORCH_LEASE_TAG"]
@@ -271,6 +278,10 @@ if not root.is_absolute() or root.resolve() != root or root == Path("/"):
 root.mkdir(mode=0o700, parents=True, exist_ok=True)
 rotation = (root / ".rotation.lock").open("a")
 fcntl.flock(rotation, fcntl.LOCK_EX)
+"""
+
+
+_ROTATE_NODE = r"""
 epoch = int(env.get("ML_ORCH_LEASE_EPOCH", "1"))
 guard = root / "guard"
 token = env.get("ML_ORCH_HANDOFF_TOKEN")
@@ -340,6 +351,8 @@ if env.get("ML_ORCH_GPU_IDS") or Path("/dev/nvidia0").exists():
             sys.exit(42)
         time.sleep(.1)
 for entry in root.iterdir():
+    if entry.name == "runtime":
+        continue
     if entry.name in ("runtime_wal.json","runtime.lock","job.lock"):
         entry.unlink()
     elif re.fullmatch("[0-9a-f]{32}",entry.name) and entry.is_dir() and not entry.is_symlink():
@@ -348,6 +361,9 @@ log = Path("/tmp/ml-orch-node.log")
 if log.exists() and not log.is_symlink() and log.stat().st_size > 16 << 20:
     log.write_bytes(b"")
 """
+
+
+_RECYCLE = _ROTATION_LOCK + _ROTATE_NODE
 
 
 def _inventory_details(output: str) -> dict[str, tuple[str, str]]:
@@ -391,6 +407,8 @@ class ColabProvider:
     def __init__(
         self,
         *,
+        bootstrap_bundle: RuntimeBundle | None = None,
+        bootstrap_mode: BootstrapMode = "auto",
         account_id: str | None = None,
         colab_bin: str = "colab",
         ssh_bin: str = "ssh",
@@ -401,6 +419,8 @@ class ColabProvider:
         high_mem_multiplier: float = 2.0,
         timeout_s: float = 60,
     ) -> None:
+        self._bootstrap_bundle = bootstrap_bundle
+        self._bootstrap_mode = bootstrap_mode
         self.account_id = account_id
         self._binary = colab_bin
         self._ssh = ssh_bin
@@ -640,31 +660,52 @@ class ColabProvider:
         ):
             raise UnsupportedCapabilityError("warm reuse requires reusable credentials")
         payload = json.dumps([config.command, env, config.working_dir])
-        script = (
-            _BOOTSTRAP.replace("{lease}", repr(lease_id))
-            .replace("{prepare}", _RECYCLE if recycle else "")
-            .replace("{payload}", repr(payload))
+        bundle = launch_bundle(
+            self._bootstrap_mode, config.command, self._bootstrap_bundle
         )
+
+        def script(upload: bool) -> str:
+            prepare = _ROTATION_LOCK if bundle else ""
+            if bundle:
+                chunks = bundle_chunks(bundle) if upload else None
+                prepare += (
+                    REMOTE_CACHE
+                    + f"""
+digest = {bundle.sha256!r}
+bundle_path = cached_bundle(root, digest, {chunks!r})
+if bundle_path is None:
+    sys.exit(43)
+sys.path.insert(0, bundle_path)
+inject_bundle(env, bundle_path, digest)
+"""
+                )
+            if recycle:
+                prepare += _ROTATE_NODE if bundle else _RECYCLE
+            return _BOOTSTRAP.format(
+                lease=repr(lease_id), prepare=prepare, payload=repr(payload)
+            )
+
         with self._lock:
             try:
                 session = self._session(lease_id)
                 self.disconnect(lease_id)
+                argv = [
+                    self._binary,
+                    "ssh",
+                    "-s",
+                    session,
+                    "--force",
+                    "-i",
+                    str(self._key()),
+                    "--",
+                    "python3",
+                    "-",
+                ]
                 result = self._runner(
-                    [
-                        self._binary,
-                        "ssh",
-                        "-s",
-                        session,
-                        "--force",
-                        "-i",
-                        str(self._key()),
-                        "--",
-                        "python3",
-                        "-",
-                    ],
-                    config.startup_timeout_s,
-                    script,
+                    argv, config.startup_timeout_s, script(not recycle)
                 )
+                if recycle and bundle and result.returncode == 43:
+                    result = self._runner(argv, config.startup_timeout_s, script(True))
                 if recycle and result.returncode == 42:
                     raise HardwareIncompatibleError("GPU unavailable after recycle")
                 if not result.returncode:

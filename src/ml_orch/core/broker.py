@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -41,7 +42,16 @@ class InvalidRequestError(ValueError):
 
 
 class HttpRuntimeClient(api.RuntimeServiceClient):
-    def __init__(self, base_url: str, timeout_s: float = 10) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        timeout_s: float = 10,
+        *,
+        expected_bundle_sha256: str | None = None,
+    ) -> None:
+        self.expected_bundle_sha256 = expected_bundle_sha256 or os.getenv(
+            "ML_ORCH_EXPECTED_BUNDLE_SHA256"
+        )
         self.base_url = base_url.rstrip("/")
         self.timeout_s = timeout_s
 
@@ -68,6 +78,13 @@ class HttpRuntimeClient(api.RuntimeServiceClient):
             with build_opener(ProxyHandler({})).open(
                 req, timeout=self.timeout_s
             ) as reply:
+                if (
+                    path == "/healthz"
+                    and self.expected_bundle_sha256
+                    and reply.headers.get("X-ML-Orch-Runtime-SHA256")
+                    != self.expected_bundle_sha256
+                ):
+                    raise ConnectionError("runtime bundle SHA-256 mismatch")
                 raw = reply.read(api.MAX_HTTP_PAYLOAD_BYTES + 1)
         except HTTPError as exc:
             with exc:

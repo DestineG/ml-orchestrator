@@ -27,6 +27,7 @@ from typing import Any, TypeVar
 from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
 
+from ml_orch.bootstrap.pyz import current_runtime_bundle_sha256
 from ml_orch.contracts import Message, canonical_json, truncate_error_signature
 from ml_orch.contracts.compute import GPUInfo
 from ml_orch.contracts.enums import AttemptState as State
@@ -1497,6 +1498,7 @@ class RuntimeService:
         self, host: str = "127.0.0.1", port: int = 0
     ) -> ThreadingHTTPServer:
         service = self
+        bundle_sha = current_runtime_bundle_sha256()
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:
@@ -1558,6 +1560,8 @@ class RuntimeService:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
+                if status == 200 and isinstance(result, HealthzResponse) and bundle_sha:
+                    self.send_header("X-ML-Orch-Runtime-SHA256", bundle_sha)
                 self.end_headers()
                 self.wfile.write(raw)
 

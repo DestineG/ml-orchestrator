@@ -990,3 +990,83 @@ def test_acquire_ambiguous_errors_stay_ambiguous(
         provider.acquire("req-ambig", HardwareRequirement(gpu_model="L4"))
 
 
+
+
+def test_bundle_cold_warm_and_missing(tmp_path: Path) -> None:
+    import sys
+
+    from ml_orch.bootstrap.pyz import bundle_chunks, get_runtime_bundle
+    from ml_orch.node.idle_guard import IdleGuard
+
+    bundle = get_runtime_bundle()
+    chunk = bundle_chunks(bundle)[0]
+    root = tmp_path.resolve() / "state"
+    cli = FakeCLI(tmp_path)
+    cli.sessions = f"[demo] {ENDPOINT} | Hardware: CPU"
+    scripts = []
+    results = []
+
+    def run(
+        argv: list[str], timeout: float, input_text: str | None = None
+    ) -> CommandResult:
+        if argv[1] != "ssh":
+            return cli.run(argv, timeout, input_text)
+        assert input_text and chunk not in " ".join(argv)
+        scripts.append(input_text)
+        # Run the actual stdin script through rotation, without touching host processes.
+        script = input_text.split("with open('/tmp/ml-orch-node.log'")[0]
+        script = (
+            script.replace('Path("/proc")', '(root/"fakeproc")')
+            .replace('Path("/dev/nvidia0")', '(root/"gpu")')
+            .replace('Path("/tmp/ml-orch-node.log")', '(root/"log")')
+        )
+        if os.name == "nt":
+            script = (
+                "import sys,types,signal\nsignal.SIGKILL=9\nsys.modules['fcntl']=types.SimpleNamespace("
+                "LOCK_EX=2,LOCK_NB=4,flock=lambda *a:None)\n"
+                + script.replace("locks.append(lock)", "lock.close()")
+            )
+        script += """
+assert sys.path[0] == env["PYTHONPATH"].split(os.pathsep)[0]
+assert env["ML_ORCH_RUNTIME_BUNDLE_SHA256"] == digest
+assert Path(bundle_path).exists()
+if "IdleGuard" in globals():
+    assert sys.modules[IdleGuard.__module__].__file__.startswith(bundle_path)
+"""
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-"],
+            input=script,
+            capture_output=True,
+            text=True,
+            cwd=tmp_path,
+            check=False,
+        )
+        if len(results) < 4:
+            assert result.returncode in (0, 43), result.stderr
+        results.append(result.returncode)
+        return CommandResult(result.returncode)
+
+    provider = ColabProvider(runner=run, key_path=cli.key, colab_bin=BINARY)
+    cfg = NodeBootstrapConfig(
+        ("python3", "-m", "ml_orch.providers.compute.colab"),
+        {"ML_ORCH_STATE_DIR": str(root)},
+    )
+    provider.bootstrap("demo", cfg)
+    assert results == [0] and chunk in scripts[0]
+    target = root / "runtime" / f"ml_orch-{bundle.sha256[:16]}.pyz"
+    assert target.read_bytes() == bundle.data and not target.stat().st_mode & 0o222
+    guard = IdleGuard(root / "guard", "demo")
+    guard.arm(0, 120)
+    provider.recycle("demo", cfg)
+    assert results == [0, 0] and chunk not in scripts[-1]
+    assert json.loads(guard.path.read_bytes())["phase"] == "ROTATING"
+    target.chmod(0o600)
+    target.unlink()
+    provider.recycle("demo", cfg)
+    assert results == [0, 0, 43, 0]
+    assert chunk not in scripts[-2] and chunk in scripts[-1]
+    target.chmod(0o600)
+    target.write_bytes(b"tampered")
+    with pytest.raises(RuntimeError, match="recycle failed"):
+        provider.recycle("demo", cfg)
+    assert results[-1] == 1 and len(scripts) == 5

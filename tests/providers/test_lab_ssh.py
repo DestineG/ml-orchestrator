@@ -945,3 +945,82 @@ def test_recycle_collected_cgroup(lab: Remote, monkeypatch: pytest.MonkeyPatch) 
         ),
     )
     assert len(vanished) == 1
+
+
+def test_probe_stage_reuse_and_reject_corruption(lab: Remote) -> None:
+    from ml_orch.bootstrap.pyz import get_runtime_bundle
+
+    bundle = get_runtime_bundle()
+    requests = []
+
+    def record(
+        argv: list[str], source: str, timeout: int
+    ) -> subprocess.CompletedProcess[str]:
+        encoded = source.split('base64.b64decode("', 1)[1].split('"', 1)[0]
+        requests.append(json.loads(base64.b64decode(encoded)))
+        return lab.run(argv, source, timeout)
+
+    provider = LabSSHProvider(lab.host, ssh_runner=record)
+    key = provider.acquire("stage", CPU).lease_id
+    directory = lab.root / "runtime"
+    directory.mkdir()
+    for i in range(4):
+        old = directory / f"ml_orch-{i:016x}.pyz"
+        old.touch()
+        os.utime(old, (100 + i, 100 + i))
+    cfg = NodeBootstrapConfig(
+        ("python3", "-m", "ml_orch.node.runtime_service"), {"PYTHONPATH": "existing"}
+    )
+    provider.bootstrap(key, cfg)
+    assert [q["op"] for q in requests[-3:]] == [
+        "check_bundle",
+        "stage_bundle",
+        "bootstrap",
+    ]
+    assert base64.b64decode("".join(requests[-2]["chunks"])) == bundle.data
+    target = directory / f"ml_orch-{bundle.sha256[:16]}.pyz"
+    assert target.read_bytes() == bundle.data
+    assert set(directory.iterdir()) == {
+        target,
+        directory / "ml_orch-0000000000000002.pyz",
+        directory / "ml_orch-0000000000000003.pyz",
+    }
+    assert not target.stat().st_mode & 0o222
+    if os.name == "posix":
+        assert directory.stat().st_mode & 0o777 == 0o700
+        assert target.stat().st_mode & 0o777 == 0o444
+    launch = json.loads(next(lab.root.glob("*.launch")).read_text())
+    assert launch["env"]["PYTHONPATH"] == str(target) + os.pathsep + "existing"
+    assert launch["env"]["ML_ORCH_RUNTIME_BUNDLE_SHA256"] == bundle.sha256
+    requests.clear()
+    provider.recycle(key, cfg)
+    assert [q["op"] for q in requests] == ["check_bundle", "recycle"]
+    assert all("chunks" not in q for q in requests)
+    target.chmod(0o600)
+    target.write_bytes(b"tampered")
+    with pytest.raises(TargetUnavailableError):
+        provider.recycle(key, cfg)
+    assert requests[-1]["op"] == "check_bundle"
+    target.write_bytes(bundle.data)
+    os.link(target, directory / "alias")
+    with pytest.raises(TargetUnavailableError):
+        provider.bootstrap(key, cfg)
+
+
+def test_bundle_symlink(lab: Remote) -> None:
+    from ml_orch.bootstrap.pyz import get_runtime_bundle
+
+    bundle = get_runtime_bundle()
+    provider = LabSSHProvider(lab.host, ssh_runner=lab.run, bootstrap_mode="always")
+    key = provider.acquire("link", CPU).lease_id
+    directory = lab.root / "runtime"
+    directory.mkdir()
+    (directory / "other").write_bytes(bundle.data)
+    try:
+        (directory / f"ml_orch-{bundle.sha256[:16]}.pyz").symlink_to(
+            directory / "other"
+        )
+    except OSError:
+        pytest.skip("symlink creation unavailable")
+    with pytest.raises(TargetUnavailableError):
+        provider.bootstrap(key, NodeBootstrapConfig(("true",)))

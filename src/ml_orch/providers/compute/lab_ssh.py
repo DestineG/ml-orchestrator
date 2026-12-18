@@ -16,6 +16,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ml_orch.bootstrap.pyz import (
+    REMOTE_CACHE,
+    BootstrapMode,
+    RuntimeBundle,
+    bundle_chunks,
+    launch_bundle,
+)
 from ml_orch.contracts.compute import (
     AllocationCapabilities,
     BillingSnapshot,
@@ -116,7 +123,9 @@ _CAPS = ComputeCapabilities(
 
 # Send source on stdin. Only the constant "python3 -" crosses the SSH shell.
 # One exclusive file reserves the entire GPU set, so partial leases cannot occur.
-_REMOTE = r'''
+_REMOTE = (
+    REMOTE_CACHE
+    + r'''
 import base64, csv, fcntl, hashlib, json, os, re, signal, shutil, socket, subprocess, tempfile, time, uuid
 from pathlib import Path
 
@@ -210,6 +219,15 @@ with open(payload) as src:
 os.unlink(payload)
 if cfg["working_dir"]:
     os.chdir(cfg["working_dir"])
+if "bundle_path" in cfg:
+    import hashlib, stat
+    bundle = cfg["bundle_path"]
+    info = os.lstat(bundle)
+    if sys.version_info < (3, 10) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("unsafe runtime")
+    with open(bundle, "rb") as src:
+        if hashlib.sha256(src.read()).hexdigest() != cfg["env"]["ML_ORCH_RUNTIME_BUNDLE_SHA256"]:
+            raise ValueError("runtime mismatch")
 os.environ.update(cfg["env"])
 os.execvp(cfg["command"][0], cfg["command"])
 """
@@ -263,6 +281,7 @@ def bootstrap(path, slot, slots, lock):
     if slot["unit_name"] or slot.get("pid"):
         return True
     cfg = q["config"]
+    slot["bundle_path"] = cfg.get("bundle_path")
     cache = root / "cache" / "inputs"
     if cache.resolve() != cache:
         raise ValueError("unsafe cache")
@@ -523,6 +542,13 @@ def main(lock):
     for path, slot in slots.items():
         if slot["lease_id"] != lease_q:
             continue
+        if op in ("check_bundle", "stage_bundle"):
+            active = {item.get("bundle_path") for item in slots.values()}
+            return bool(cached_bundle(root, q["sha256"], q.get("chunks"), active))
+        if op in ("bootstrap", "recycle") and q.get("sha256"):
+            cfg = q["config"]
+            cfg["bundle_path"] = cached_bundle(root, q["sha256"])
+            inject_bundle(cfg["env"], cfg["bundle_path"], q["sha256"])
         if slot.get("pending") and op in ("bootstrap", "inspect", "release", "recycle"):
             recover_pending(path, slot)
         if op == "recycle":
@@ -545,6 +571,7 @@ def main(lock):
 with (root / ".mutex").open("a") as lock:
     print(json.dumps(main(lock)))
 '''
+)
 
 
 def _run(
@@ -607,6 +634,8 @@ class LabSSHProvider:
         self,
         host: LabHostConfig,
         *,
+        bootstrap_bundle: RuntimeBundle | None = None,
+        bootstrap_mode: BootstrapMode = "auto",
         allow_unsafe_setsid_fallback: bool = False,
         ssh_runner: Callable[
             [list[str], str, int], subprocess.CompletedProcess[str]
@@ -614,6 +643,8 @@ class LabSSHProvider:
         tunnel_spawner: Callable[[list[str]], subprocess.Popen[bytes]] = _spawn,
         wait_for_bind: Callable[[subprocess.Popen[bytes], int], None] = _wait_for_bind,
     ) -> None:
+        self._bootstrap_bundle = bootstrap_bundle
+        self._bootstrap_mode = bootstrap_mode
         self.host = host
         self._allow_unsafe_setsid_fallback = allow_unsafe_setsid_fallback
         self.account_id = f"{host.user}@{host.hostname}:{host.port}"
@@ -758,6 +789,32 @@ class LabSSHProvider:
             tuple(GPUInfo(i, model, free, True) for i, model, free in devices),
         )
 
+    def _bundle_args(
+        self, lease_id: str, config: NodeBootstrapConfig
+    ) -> dict[str, str]:
+        # Legacy host:uuid leases have no machine namespace to pin a multi-RPC upload.
+        if self._bootstrap_mode == "auto" and re.fullmatch(
+            r"[^:]+:[0-9a-f]{32}", lease_id
+        ):
+            return {}
+        bundle = launch_bundle(
+            self._bootstrap_mode, config.command, self._bootstrap_bundle
+        )
+        if bundle is None:
+            return {}
+        hit = self._rpc("check_bundle", lease=lease_id, sha256=bundle.sha256)
+        if hit is None or (
+            not hit
+            and not self._rpc(
+                "stage_bundle",
+                chunks=bundle_chunks(bundle),
+                lease=lease_id,
+                sha256=bundle.sha256,
+            )
+        ):
+            raise TargetUnavailableError("runtime staging failed")
+        return {"sha256": bundle.sha256}
+
     def recycle(self, lease_id: str, config: NodeBootstrapConfig) -> None:
         with self._lock:
             self.disconnect(lease_id)
@@ -766,6 +823,7 @@ class LabSSHProvider:
                 lease=lease_id,
                 config=config.to_dict(),
                 timeout=config.startup_timeout_s + 40,
+                **self._bundle_args(lease_id, config),
             ):
                 raise TargetUnavailableError("lease absent")
 
@@ -775,6 +833,7 @@ class LabSSHProvider:
             lease=lease_id,
             config=config.to_dict(),
             timeout=config.startup_timeout_s + 20,
+            **self._bundle_args(lease_id, config),
         ):
             raise TargetUnavailableError("lease absent")
 
