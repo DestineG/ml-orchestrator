@@ -26,3 +26,6 @@ typing-extensions = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[project.scripts]
+ml-orch = "ml_orch.cli.main:main"
