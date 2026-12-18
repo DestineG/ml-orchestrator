@@ -50,7 +50,12 @@ from ml_orch.contracts.spec_policy import (
 from ml_orch.contracts.storage import ManifestDocument, ObjectRef
 
 from ._locks import exclusive_file_lock
-from .grants import BudgetGrant, check_grant_admission, grant_available
+from .grants import (
+    BudgetGrant,
+    GrantExceededError,
+    check_grant_admission,
+    grant_available,
+)
 from .state_machines import AttemptStateMachine, LeaseStateMachine
 from .targets import ExecutionTarget, TargetRecord
 
@@ -460,10 +465,10 @@ class ControlStateStore:
     """Serialize writers across instances and processes. Publish in memory only after durable replace."""
 
     def __init__(self, state_dir: str | Path) -> None:
-        self._mutex = RLock()
         self._operation = local()
         self._locked = False
         self.path = Path(state_dir).resolve() / "control.wal"
+        self._mutex = self.mutex("store", str(self.path))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.data: Journal
         with self.lock:
@@ -737,13 +742,19 @@ class BudgetLedger:
         *,
         billing_scope: str = "default",
         safety_buffer: float | None = None,
+        require_grant_for_paid: bool = True,
     ) -> None:
+        self.require_grant = require_grant_for_paid
         self.store = store
         self.billing_scope = billing_scope
         self._buffer = safety_buffer
 
     def for_scope(self, billing_scope: str) -> BudgetLedger:
-        return BudgetLedger(self.store, billing_scope=billing_scope)
+        return BudgetLedger(
+            self.store,
+            billing_scope=billing_scope,
+            require_grant_for_paid=self.require_grant,
+        )
 
     @property
     def account_balance(self) -> float | None:
@@ -785,10 +796,11 @@ class BudgetLedger:
         warm: bool = False,
         exclude_request_id: str | None = None,
     ) -> None:
-        if (
-            track.grant_id is None
-            or d.billing_scopes[self.billing_scope].billing_unit is BillingUnit.NONE
-        ):
+        if d.billing_scopes[self.billing_scope].billing_unit is BillingUnit.NONE:
+            return
+        if track.grant_id is None:
+            if self.require_grant:
+                raise GrantExceededError("grant: paid target requires an active grant")
             return
         check_grant_admission(
             d.grants.get(track.grant_id),
@@ -835,6 +847,13 @@ class BudgetLedger:
                 hardware_profile=track.spec.hardware if track else None,
                 reserved_at_observation_s=scope.last_observed_at_s if scope else None,
             )
+            if (
+                self.require_grant
+                and scope
+                and scope.billing_unit is not BillingUnit.NONE
+                and (track is None or track.grant_id is None)
+            ):
+                raise GrantExceededError("grant: paid target requires an active grant")
             if request_id in d.leases:
                 raise ValueError("duplicate reservation")
             if self.available < amount:
@@ -1061,13 +1080,18 @@ class BudgetLedger:
             if (
                 self.available + lease.reserved_remaining < closed.reserved_remaining
                 or (
+                    self.require_grant
+                    and unit is not BillingUnit.NONE
+                    and grant is None
+                )
+                or (
                     grant
                     and (
                         grant.revoked
                         or not grant.allow_warm_reuse
                         or now >= grant.expires_at_s
                         or grant_available(grant, d.leases.values(), lease.request_id)
-                        < closed.reserved_remaining
+                        < closed.active_segment_cap
                     )
                 )
             ):

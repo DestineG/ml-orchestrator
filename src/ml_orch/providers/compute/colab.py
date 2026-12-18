@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import secrets
 import socket
 import stat
 import subprocess
@@ -53,6 +54,7 @@ from ml_orch.contracts.errors import (
     UnsupportedCapabilityError,
 )
 from ml_orch.contracts.storage import StorageProxyPolicy
+from ml_orch.ops.redact import SecretRedactor
 
 _OWNER = ResourceOwnership.EPHEMERAL_OWNED
 _RATES = {"CPU": 0.08, "T4": 1.96, "L4": 4.82, "G4": 5.5, "A100": 13.08, "H100": 15.0}
@@ -258,7 +260,11 @@ os.umask(0o077)
 env["ML_ORCH_LEASE_TAG"] = {lease}
 env["ML_ORCH_CACHE_DIR"] = os.path.join(env.get("ML_ORCH_STATE_DIR","/content/ml-orch"),"cache","inputs")
 {prepare}
-with open('/tmp/ml-orch-node.log','ab') as log:
+import tempfile
+private_dir = tempfile.mkdtemp(prefix="ml-orch-")
+os.chmod(private_dir,0o700)
+fd = os.open(os.path.join(private_dir,"runtime.log"),os.O_CREAT|os.O_WRONLY|os.O_EXCL|getattr(os,"O_NOFOLLOW",0),0o600)
+with os.fdopen(fd,"wb") as log:
     p=subprocess.Popen(cmd,env={{**os.environ,**env}},cwd=cwd,start_new_session=True,
         stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
 try:
@@ -357,9 +363,6 @@ for entry in root.iterdir():
         entry.unlink()
     elif re.fullmatch("[0-9a-f]{32}",entry.name) and entry.is_dir() and not entry.is_symlink():
         shutil.rmtree(entry)
-log = Path("/tmp/ml-orch-node.log")
-if log.exists() and not log.is_symlink() and log.stat().st_size > 16 << 20:
-    log.write_bytes(b"")
 """
 
 
@@ -419,6 +422,7 @@ class ColabProvider:
         high_mem_multiplier: float = 2.0,
         timeout_s: float = 60,
     ) -> None:
+        self.redactor = SecretRedactor()
         self._bootstrap_bundle = bootstrap_bundle
         self._bootstrap_mode = bootstrap_mode
         self.account_id = account_id
@@ -429,7 +433,7 @@ class ColabProvider:
         self._spawner = spawner
         self._rates = {**_RATES, **(rates or {})}
         self._multiplier = high_mem_multiplier
-        if any(not math.isfinite(v) or v < 0 for v in self._rates.values()) or not (
+        if any(not math.isfinite(v) or v <= 0 for v in self._rates.values()) or not (
             1 <= high_mem_multiplier < math.inf
         ):
             raise ValueError("invalid Colab rates")
@@ -460,7 +464,7 @@ class ColabProvider:
             [self._binary, *args], self._timeout if timeout is None else timeout
         )
         if result.returncode:
-            detail = (result.stderr or result.stdout).strip()
+            detail = self.redactor.text((result.stderr or result.stdout).strip())
             raise RuntimeError(
                 _BUSY
                 if re.search(r"\b429\b", detail)
@@ -497,7 +501,7 @@ class ColabProvider:
                 result = self._call(*args)
             except RuntimeError as exc:
                 if _REFUSED.search(str(exc)):
-                    raise TargetUnavailableError(str(exc)) from exc
+                    raise TargetUnavailableError(self.redactor.text(str(exc))) from None
                 raise AllocationAmbiguousError(request_id) from exc
             except (OSError, subprocess.SubprocessError) as exc:
                 raise AllocationAmbiguousError(request_id) from exc
@@ -536,13 +540,9 @@ class ColabProvider:
         if cached and cached in rows and rows[cached][0] == cached:
             return cached
         is_endpoint = bool(_ENDPOINT.fullmatch(lease_id))
-        if not is_endpoint and any(
-            not name for name, _ in rows.values()
-        ):
+        if not is_endpoint and any(not name for name, _ in rows.values()):
             raise ConnectionError("Anonymous Colab session may still be active")
-        if is_endpoint and any(
-            not _ENDPOINT.fullmatch(ep) for ep in rows
-        ):
+        if is_endpoint and any(not _ENDPOINT.fullmatch(ep) for ep in rows):
             raise ConnectionError("Name-only Colab session may still be active")
         return None
 
@@ -628,6 +628,7 @@ class ColabProvider:
                     self._sessions.pop(ep)
                     self._models.pop(ep, None)
             self._models.pop(session, None)
+            self._metadata(lease_id).unlink(missing_ok=True)
             return True
 
     def _session(self, lease_id: str) -> str:
@@ -649,6 +650,28 @@ class ColabProvider:
     def bootstrap(self, lease_id: str, config: NodeBootstrapConfig) -> None:
         self._launch(lease_id, config, recycle=False)
 
+    def _metadata(self, lease_id: str) -> Path:
+        key = hashlib.sha256(
+            json.dumps([self.account_id, lease_id]).encode()
+        ).hexdigest()
+        return Path.home() / ".ml_orch" / "runtime_credentials" / (key + ".json")
+
+    def runtime_client_options(self, lease_id: str) -> dict[str, str | None]:
+        path = self._metadata(lease_id)
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or (os.name == "posix" and info.st_mode & 0o077)
+        ):
+            raise ValueError("unsafe runtime credentials")
+        row = json.loads(path.read_bytes())
+        self.redactor.register(row["auth_token"])
+        return {
+            "auth_token": row["auth_token"],
+            "expected_bundle_sha256": row["expected_bundle_sha256"],
+        }
+
     def _launch(
         self, lease_id: str, config: NodeBootstrapConfig, *, recycle: bool
     ) -> None:
@@ -659,10 +682,28 @@ class ColabProvider:
             and env.get("ML_ORCH_DRIVE_UNLINK", "1") == "1"
         ):
             raise UnsupportedCapabilityError("warm reuse requires reusable credentials")
-        payload = json.dumps([config.command, env, config.working_dir])
         bundle = launch_bundle(
             self._bootstrap_mode, config.command, self._bootstrap_bundle
         )
+
+        path = self._metadata(lease_id)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        handoff = env.get("ML_ORCH_HANDOFF_TOKEN")
+        # A lost launch response may cause replay of the same epoch. Reuse its
+        # credentials so a surviving runtime remains reachable after restart.
+        identity = handoff or (env.get("ML_ORCH_ATTEMPT_ID") if not recycle else None)
+        epoch = hashlib.sha256(identity.encode()).hexdigest() if identity else None
+        previous = json.loads(path.read_bytes()) if epoch and path.exists() else {}
+        digest = bundle.sha256 if bundle else None
+        if epoch and previous.get("epoch") == epoch:
+            if previous["expected_bundle_sha256"] != digest:
+                raise ValueError("bundle changed during recycle")
+            token = str(previous["auth_token"])
+        else:
+            token = secrets.token_hex(24)
+        self.redactor.register(token)
+        env["ML_ORCH_RUNTIME_TOKEN"] = token
+        payload = json.dumps([config.command, env, config.working_dir])
 
         def script(upload: bool) -> str:
             prepare = _ROTATION_LOCK if bundle else ""
@@ -677,6 +718,7 @@ if bundle_path is None:
     sys.exit(43)
 sys.path.insert(0, bundle_path)
 inject_bundle(env, bundle_path, digest)
+cmd = bundle_command(cmd,bundle_path)
 """
                 )
             if recycle:
@@ -701,6 +743,20 @@ inject_bundle(env, bundle_path, digest)
                     "python3",
                     "-",
                 ]
+                with tempfile.NamedTemporaryFile(
+                    dir=path.parent, mode="w", delete=False
+                ) as out:
+                    json.dump(
+                        {
+                            "auth_token": token,
+                            "expected_bundle_sha256": digest,
+                            "epoch": epoch,
+                        },
+                        out,
+                    )
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(out.name, path)
                 result = self._runner(
                     argv, config.startup_timeout_s, script(not recycle)
                 )

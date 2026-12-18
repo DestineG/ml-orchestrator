@@ -132,6 +132,7 @@ class JobConfig(Message):
     candidate_targets: tuple[Name, ...] = ()
     grant_id: Name | None = None
     ignore_file: Name | None = None
+    lock_file: Name | None = None
     schema_version: Version = 1
 
     def __post_init__(self) -> None:

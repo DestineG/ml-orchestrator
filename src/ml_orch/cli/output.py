@@ -1,12 +1,11 @@
 """One output boundary for diagnostics, prompts and command results."""
 
 import json
-import os
 import sys
 from dataclasses import dataclass, field
 from typing import Any, TextIO
 
-from ml_orch.ops.redact import SecretRedactor, detect_suspicious_secrets
+from ml_orch.ops.redact import SecretRedactor
 
 
 @dataclass
@@ -21,9 +20,7 @@ class Output:
     redactor: SecretRedactor = field(default_factory=SecretRedactor)
 
     def __post_init__(self) -> None:
-        self.redactor.register(
-            *(v for k, v in os.environ.items() if detect_suspicious_secrets({k: v}))
-        )
+        self.redactor.register_environment()
 
     def confirm(self, message: str) -> bool:
         if self.machine:

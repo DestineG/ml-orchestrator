@@ -115,3 +115,9 @@ with open(sys.argv[1], "a+b") as handle:
             list(pool.map(lambda _: increment(), range(8)))
         assert proc.wait(timeout=10) == 0
     assert counter.read_text() == "9"
+
+
+def test_corrupt_optional_live_image(tmp_path):
+    for raw in (b"{", b"[]", b"\xff"):
+        (tmp_path / "live_snapshot.json").write_bytes(raw)
+        assert not read_cluster_snapshot(tmp_path)["live"]

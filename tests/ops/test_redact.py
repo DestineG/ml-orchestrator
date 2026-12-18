@@ -36,7 +36,31 @@ def test_patterns(pattern):
 def test_recursive():
     scrub = SecretRedactor()
     scrub.register("runtime")
-    assert "runtime" not in str(scrub.redact_data({"runtime": ["before runtime"]}))
+    assert scrub.redact_data({"runtime": ["before runtime"]}) == {
+        "runtime": ["before [REDACTED]"]
+    }
     assert "private" not in str(redact_data({"items": [{"password": "private"}]}))
     assert detect_suspicious_secrets({"entrypoint": ["run", "--api-key", "123"]})
     assert not detect_suspicious_secrets({"batch": 8, "entrypoint": ["train.py"]})
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Basic abcdefgh",
+        "Authorization: Basic abcdefgh",
+        "socks5h://me:abcdefgh@host/path",
+        "ftp://me:abcdefgh@host",
+    ],
+)
+def test_extended_auth(text):
+    assert "abcdefgh" not in redact_text(text)
+    for key in (
+        "credential_ref",
+        "handoff_token",
+        "cookie",
+        "signed_url",
+        "private_key",
+        "api_key",
+    ):
+        assert redact_data({key: "abcdefgh"}) == {key: "[REDACTED]"}

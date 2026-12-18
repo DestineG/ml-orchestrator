@@ -49,7 +49,9 @@ def test_transition_graphs() -> None:
 
 def test_budget_race_and_recovery(tmp_path: Path) -> None:
     p = MockComputeProvider(balance=11)
-    ledger = BudgetLedger(ControlStateStore(tmp_path), safety_buffer=1)
+    ledger = BudgetLedger(
+        ControlStateStore(tmp_path), require_grant_for_paid=False, safety_buffer=1
+    )
     ledger.update_account(p.get_billing())
     barrier = Barrier(8)
 
@@ -70,7 +72,7 @@ def test_budget_race_and_recovery(tmp_path: Path) -> None:
     )
     ledger.record_billed_delta(admitted[0], 2, observation_id="charge")
     ledger.store.path.with_suffix(".tmp").write_bytes(b"incomplete")
-    recovered = BudgetLedger(ControlStateStore(tmp_path))
+    recovered = BudgetLedger(ControlStateStore(tmp_path), require_grant_for_paid=False)
     assert recovered.store.data == ledger.store.data
     assert recovered.account_balance == 9 and recovered.available == 0
     assert recovered.store.data.billing_scopes["default"].unattributed_cu == 0
@@ -88,7 +90,7 @@ def test_shared_free_and_tunnels(tmp_path: Path) -> None:
         allocation=AllocationCapabilities(True, True, True, True),
     )
     p = MockComputeProvider(caps)
-    ledger = BudgetLedger(ControlStateStore(tmp_path))
+    ledger = BudgetLedger(ControlStateStore(tmp_path), require_grant_for_paid=False)
     ledger.update_account(p.get_billing())
     assert ledger.reserve("id", 999).reserved_remaining == 0
     assert p.reconcile("id") is None
@@ -110,7 +112,7 @@ def test_shared_free_and_tunnels(tmp_path: Path) -> None:
 
 
 def _try_reserve(path: Path, key: str, barrier: Barrier) -> bool:
-    ledger = BudgetLedger(ControlStateStore(path))
+    ledger = BudgetLedger(ControlStateStore(path), require_grant_for_paid=False)
     barrier.wait(timeout=30)
     try:
         ledger.reserve(key, 5)
@@ -120,7 +122,7 @@ def _try_reserve(path: Path, key: str, barrier: Barrier) -> bool:
 
 
 def test_process_admission_serialized(tmp_path: Path) -> None:
-    ledger = BudgetLedger(ControlStateStore(tmp_path))
+    ledger = BudgetLedger(ControlStateStore(tmp_path), require_grant_for_paid=False)
     ledger.update_account(MockComputeProvider(balance=5).get_billing())
     ctx = multiprocessing.get_context("spawn")
     with (
@@ -138,7 +140,7 @@ def test_process_admission_serialized(tmp_path: Path) -> None:
 
 
 def test_billing_unattributed_and_replay(tmp_path: Path) -> None:
-    ledger = BudgetLedger(ControlStateStore(tmp_path))
+    ledger = BudgetLedger(ControlStateStore(tmp_path), require_grant_for_paid=False)
     initial = MockComputeProvider(balance=20).get_billing()
     ledger.update_account(initial)
     for key in ("a", "b", "closed"):
@@ -149,7 +151,7 @@ def test_billing_unattributed_and_replay(tmp_path: Path) -> None:
             )
     snapshot = replace(initial, balance=8, observed_at_s=initial.observed_at_s + 1)
     ledger.update_account(snapshot)
-    recovered = BudgetLedger(ControlStateStore(tmp_path))
+    recovered = BudgetLedger(ControlStateStore(tmp_path), require_grant_for_paid=False)
     recovered.update_account(replace(snapshot, balance=0))
     recovered.update_account(initial)
     d = recovered.store.data
@@ -165,3 +167,7 @@ def test_billing_unattributed_and_replay(tmp_path: Path) -> None:
     recovered.record_billed_delta("b", 3, observation_id="debit")
     assert recovered.available == 1
     assert recovered.store.data.billing_scopes["default"].unattributed_cu == 9
+
+
+def test_store_mutex_shared(tmp_path):
+    assert ControlStateStore(tmp_path)._mutex is ControlStateStore(tmp_path)._mutex

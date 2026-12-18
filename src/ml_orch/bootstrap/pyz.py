@@ -29,6 +29,7 @@ _MODULES = {
     "": "__init__",
     "bootstrap/": "__init__ pyz",
     "contracts/": "__init__ compute enums errors runtime_api spec_policy storage workload",
+    "ops/": "__init__ redact",
     "node/": "__init__ idle_guard input_cache job_supervisor resources runtime_service storage_proxy telemetry",
     "providers/": "__init__",
     "providers/compute/": "__init__ colab mock",
@@ -216,7 +217,7 @@ def cached_bundle(root, digest, chunks=None, active=()):
                 out.flush()
                 os.fsync(out.fileno())
             verified(temp)
-            temp.chmod(0o444)
+            temp.chmod(0o400)
             os.replace(temp, target)
         finally:
             temp.unlink(missing_ok=True)
@@ -228,8 +229,18 @@ def cached_bundle(root, digest, chunks=None, active=()):
                 if os.name == "nt":
                     stale.chmod(0o600)
                 stale.unlink()
-    target.chmod(0o444)
+    target.chmod(0o400)
     return str(target)
+
+def bundle_command(cmd, path):
+    if "-m" in cmd:
+        idx = cmd.index("-m")
+        module = cmd[idx+1]
+        if module.startswith("ml_orch."):
+            code = ("import sys,runpy;sys.path.insert(0," + repr(path)
+                    + ");runpy.run_module(" + repr(module) + ",run_name='__main__',alter_sys=True)")
+            return cmd[:idx] + ["-c", code] + cmd[idx+2:]
+    return cmd
 
 def inject_bundle(env, path, digest):
     if not path:

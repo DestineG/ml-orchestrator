@@ -103,3 +103,59 @@ def test_lazy(tmp_path):
     assert not storage.list("inputs").items
     assert inputs["m"][0].sha256 == spec.code_sha256
     assert pack.target_input_resolver(spec, target) == inputs["m"]
+
+
+def test_private_keys_and_hardlink(tmp_path):
+    root = tmp_path / "src"
+    root.mkdir()
+    for name in ("id_ecdsa", "x.key", "x.p12", "x.pfx", "train.py"):
+        (root / name).write_text("x")
+    path = tmp_path / "archive.tar"
+    pack_code_tar(root, path)
+    with tarfile.open(path) as archive:
+        assert archive.getnames() == ["train.py"]
+    (root / "alias").hardlink_to(root / "x.key")
+    with pytest.raises(ValueError, match="unsafe"):
+        pack_code_tar(root, path)
+
+
+def test_member_swap_and_reparse(tmp_path, monkeypatch):
+    import os
+    import stat
+    from types import SimpleNamespace
+
+    from ml_orch.packaging.inputs import _unsafe
+
+    fake = SimpleNamespace(
+        lstat=lambda: SimpleNamespace(
+            st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT
+        )
+    )
+    assert _unsafe(fake)
+    source = tmp_path / "train.py"
+    source.write_text("good")
+    other = tmp_path / "bad"
+    other.write_text("evil")
+    original = os.open
+
+    def swap(path, *args, **kwargs):
+        return original(other if path == source else path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swap)
+    with pytest.raises(ValueError, match="changed"):
+        pack_code_tar(source, tmp_path / "archive.tar")
+
+
+def test_parallel_stage(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "train.py"
+    path.write_text("good")
+    job = JobConfig(("train.py",), ExperimentPolicy(1, 2, 3), code_file=str(path))
+
+    def stage(_):
+        return InputPackager(tmp_path).prepare_spec_and_inputs(job, [])[0]
+
+    with ThreadPoolExecutor(4) as pool:
+        assert len({s.code_sha256 for s in pool.map(stage, range(8))}) == 1
+    assert len(list((tmp_path / "input_staging").glob("*.tar"))) == 1

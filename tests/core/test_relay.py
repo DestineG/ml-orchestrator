@@ -133,6 +133,7 @@ def test_idle_pool_and_limits(warm: Rig) -> None:
         state_dir=warm.path,
         targets=[target],
         input_resolver=lambda spec: (warm.code, (), None),
+        require_grant_for_paid=False,
     )
     one = warm.start()
     two = warm.start()

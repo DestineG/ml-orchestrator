@@ -30,7 +30,7 @@ from ml_orch.contracts import (
     canonical_json,
     truncate_error_signature,
 )
-from ml_orch.contracts.enums import AttemptState, LeaseState
+from ml_orch.contracts.enums import AttemptState, BillingUnit, LeaseState
 from ml_orch.contracts.errors import (
     GenerationConflictError,
     HardwareIncompatibleError,
@@ -127,6 +127,9 @@ class WorkflowSpec(Message):
     nodes: tuple[WorkflowNode, ...]
     name: Name | None = None
     grant_id: Name | None = None
+    recipe_digest: Digest | None = None
+    target_config_digest: Digest | None = None
+    input_digests: Mapping[Name, tuple[Digest, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -181,6 +184,8 @@ class WorkflowState(Message):
 class WorkflowReceipt(Message):
     digest: Digest
     workflow_id: Name
+    target_config_digest: Digest | None = None
+    input_digests: Mapping[Name, tuple[Digest, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -400,6 +405,12 @@ class WorkflowEngine:
             key = uuid4().hex
             if idempotency_key is not None:
                 payload = spec.to_dict()
+                if not spec.input_digests:
+                    payload.pop("input_digests")
+                if spec.recipe_digest is None:
+                    payload.pop("recipe_digest")
+                if spec.target_config_digest is None:
+                    payload.pop("target_config_digest")
                 if spec.grant_id is None:
                     payload.pop("grant_id")
                 digest = hashlib.sha256(canonical_json(payload)).hexdigest()
@@ -408,7 +419,9 @@ class WorkflowEngine:
                     if prior.digest != digest:
                         raise IdempotencyConflictError()
                     return self._journal.workflows[prior.workflow_id]
-                receipts[idempotency_key] = WorkflowReceipt(digest, key)
+                receipts[idempotency_key] = WorkflowReceipt(
+                    digest, key, spec.target_config_digest, spec.input_digests
+                )
             for node in _ordered(spec):
                 if (
                     node.relay_after
@@ -712,6 +725,22 @@ class WorkflowEngine:
                     for k in candidates
                     if k == parent and node.policy.allow_warm_reuse
                 ]
+            if (
+                self.service.ledger.require_grant
+                and not wf.spec.grant_id
+                and candidates
+            ):
+                paid = {
+                    r.target_id
+                    for r in self.service.list_targets()
+                    if r.billing_unit is not BillingUnit.NONE
+                }
+                candidates = [k for k in candidates if k not in paid]
+                if not candidates:
+                    nodes[key] = self._failed(
+                        state, "grant: paid target requires an active grant"
+                    )
+                    return wf
             if self.advisor and not node.target_id:
                 candidates = self.advisor.rank_targets(
                     node.spec,

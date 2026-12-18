@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ml_orch.contracts import Amount, Message, Name
+from ml_orch.contracts.enums import LeaseState
 from ml_orch.contracts.errors import BudgetExceededError
 
 if TYPE_CHECKING:
@@ -42,6 +43,17 @@ class BudgetGrant(Message):
             raise ValueError("grant amount and expiration must be positive")
 
 
+def grant_reservation(lease: LeaseRecord) -> float:
+    """Account settlement never releases a grant's open segment hold."""
+    if lease.state is LeaseState.RELEASED:
+        return 0.0
+    return (
+        lease.active_segment_cap
+        if lease.active_segment_cap > 0
+        else lease.initial_reservation
+    )
+
+
 def grant_available(
     grant: BudgetGrant,
     leases: Iterable[LeaseRecord],
@@ -53,7 +65,7 @@ def grant_available(
         grant.max_spend
         - grant.spent
         - sum(
-            lease.reserved_remaining
+            grant_reservation(lease)
             for lease in leases
             if lease.grant_id == grant.grant_id
             and lease.request_id != exclude_request_id
@@ -77,28 +89,28 @@ def check_grant_admission(
     now: float | None = None,
 ) -> None:
     if grant is None or grant.revoked:
-        raise GrantExceededError("unknown or revoked grant")
+        raise GrantExceededError("grant: unknown or revoked grant")
     if billing_scope != grant.billing_scope:
-        raise GrantExceededError("wrong billing scope")
+        raise GrantExceededError("grant: wrong billing scope")
     if grant.allowed_targets and target_id not in grant.allowed_targets:
-        raise GrantExceededError("target outside grant")
+        raise GrantExceededError("grant: target outside grant")
     if grant.bound_workflow_id is not None and workflow_id != grant.bound_workflow_id:
-        raise GrantExceededError("wrong workflow")
+        raise GrantExceededError("grant: wrong workflow")
     if not supports_native_deadline and not grant.acknowledged_best_effort_stop:
-        raise GrantExceededError("best effort stop requires acknowledgement")
+        raise GrantExceededError("grant: best effort stop requires acknowledgement")
     now = time.time() if now is None else now
     if not all(math.isfinite(v) and v >= 0 for v in (now, duration_s, needed_amount)):
-        raise GrantExceededError("invalid reservation")
+        raise GrantExceededError("grant: invalid reservation")
     if now >= grant.expires_at_s or now + duration_s > grant.expires_at_s:
-        raise GrantExceededError("deadline outside grant")
+        raise GrantExceededError("grant: deadline outside grant")
     if requires_warm_reuse and not grant.allow_warm_reuse:
-        raise GrantExceededError("warm reuse forbidden")
+        raise GrantExceededError("grant: warm reuse forbidden")
     if is_resume and not grant.allow_resume:
-        raise GrantExceededError("resume forbidden")
+        raise GrantExceededError("grant: resume forbidden")
     if (
         grant.max_single_job_spend is not None
         and needed_amount > grant.max_single_job_spend
     ):
-        raise GrantExceededError("single job limit exceeded")
+        raise GrantExceededError("grant: single job limit exceeded")
     if needed_amount > grant_available(grant, leases, exclude_request_id):
-        raise GrantExceededError("grant balance exceeded")
+        raise GrantExceededError("grant: grant balance exceeded")

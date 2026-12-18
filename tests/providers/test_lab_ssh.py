@@ -659,6 +659,7 @@ def test_pending_recovery(lab: Remote, states: str, operation: str) -> None:
     with pytest.raises(TargetUnavailableError):
         provider.bootstrap(key, cfg)
     path = next(lab.root.glob("*.json"))
+    assert not path.with_suffix(".launch").exists()
     assert json.loads(path.read_text())["pending"]
     lab.states = states
     lab.launch_rc = 0
@@ -988,14 +989,22 @@ def test_probe_stage_reuse_and_reject_corruption(lab: Remote) -> None:
     assert not target.stat().st_mode & 0o222
     if os.name == "posix":
         assert directory.stat().st_mode & 0o777 == 0o700
-        assert target.stat().st_mode & 0o777 == 0o444
+        assert target.stat().st_mode & 0o777 == 0o400
     launch = json.loads(next(lab.root.glob("*.launch")).read_text())
     assert launch["env"]["PYTHONPATH"] == str(target) + os.pathsep + "existing"
     assert launch["env"]["ML_ORCH_RUNTIME_BUNDLE_SHA256"] == bundle.sha256
+    opts = lab.provider().runtime_client_options(key)
+    assert opts["auth_token"] == launch["env"]["ML_ORCH_RUNTIME_TOKEN"]
+    assert opts["expected_bundle_sha256"] == bundle.sha256
+    assert "sys.path.insert(0," in launch["command"][2]
+    assert opts["auth_token"] not in str(lab.commands)
     requests.clear()
     provider.recycle(key, cfg)
     assert [q["op"] for q in requests] == ["check_bundle", "recycle"]
     assert all("chunks" not in q for q in requests)
+    assert (
+        lab.provider().runtime_client_options(key)["auth_token"] != opts["auth_token"]
+    )
     target.chmod(0o600)
     target.write_bytes(b"tampered")
     with pytest.raises(TargetUnavailableError):
@@ -1024,3 +1033,16 @@ def test_bundle_symlink(lab: Remote) -> None:
         pytest.skip("symlink creation unavailable")
     with pytest.raises(TargetUnavailableError):
         provider.bootstrap(key, NodeBootstrapConfig(("true",)))
+
+
+def test_bootstrap_replaces_stale_slot(lab):
+    provider = lab.provider()
+    key = provider.acquire("stale", CPU).lease_id
+    provider.bootstrap(key, NodeBootstrapConfig(("true",)))
+    old = provider.runtime_client_options(key)
+    assert not old["expected_bundle_sha256"]
+    provider.bootstrap(
+        key, NodeBootstrapConfig(("python3", "-m", "ml_orch.node.runtime_service"))
+    )
+    opts = provider.runtime_client_options(key)
+    assert opts["auth_token"] != old["auth_token"] and opts["expected_bundle_sha256"]

@@ -444,7 +444,9 @@ run_batched_sweep([1,2,3],work,checkpoint_interval=2)
             bootstrap_hook=bootstrap,
             connect_url_factory=lambda lease, port: urls[lease],
         )
-        control = LocalControlService(provider, client, tmp_path / "control")
+        control = LocalControlService(
+            provider, client, tmp_path / "control", require_grant_for_paid=False
+        )
         control.register_inputs(spec.compute_spec_sha256(), code)
         first = control.submit_experiment(spec, ExperimentPolicy(10, 60, 90))
         assert first.lease_id

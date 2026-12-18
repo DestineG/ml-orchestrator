@@ -89,7 +89,10 @@ def read_cluster_snapshot(
     root = Path(state_dir)
     data, _ = _image(root / "control.wal")
     workflow, _ = _image(root / "workflow.wal")
-    live, stamp = _image(root / "live_snapshot.json")
+    try:
+        live, stamp = _image(root / "live_snapshot.json")
+    except (OSError, ValueError, TypeError):
+        live, stamp = {}, None
     leases = [LeaseRecord.from_dict(row) for row in data.get("leases", {}).values()]
     grants = [BudgetGrant.from_dict(row) for row in data.get("grants", {}).values()]
     scopes = data.get("billing_scopes", {})

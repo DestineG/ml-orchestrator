@@ -119,7 +119,7 @@ def test_release_failure(service):
 def test_billing_unknown(service):
     with patch.object(service.provider, "get_billing", side_effect=OSError):
         assert run_cleanup(service).exit_code == 2
-        assert run_cleanup(service, verify_billing=False).exit_code == 0
+        assert run_cleanup(service, verify_billing=False).exit_code == 2
 
 
 def test_running_and_relay(service):
@@ -153,7 +153,8 @@ def test_running_and_relay(service):
             )
         )
     result = run_cleanup(service)
-    assert result.still_running_tracks == ["track"] and result.exit_code == 0
+    assert result.still_running_tracks == ["track"] and result.exit_code == 2
+    assert result.status == CleanupStatus.ACTIVE_WORK_REMAINING
     assert service.store.data.relay_queue and service.provider.list()
     manifest = ManifestDocument(
         "track",
@@ -179,3 +180,17 @@ def test_running_and_relay(service):
     assert result.exit_code == 0 and set(result.stopped_tracks) == {"track", "next"}
     assert not service.store.data.relay_queue and not service.provider.list()
     assert service.storage.head(published[0].object_id) == published[0]
+
+
+def test_private_tunnel_and_missing_target(service, monkeypatch):
+    from types import SimpleNamespace
+
+    from ml_orch.contracts.errors import TargetUnavailableError
+
+    proc = SimpleNamespace(poll=lambda: None)
+    monkeypatch.setattr(service.provider, "_tunnels", {"x": [proc]}, raising=False)
+    assert run_cleanup(service).exit_code == 2
+    proc.poll = lambda: 0
+    assert run_cleanup(service).exit_code == 0
+    with patch.object(service, "resolve", side_effect=TargetUnavailableError):
+        assert run_cleanup(service).exit_code == 2

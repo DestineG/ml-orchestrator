@@ -953,3 +953,46 @@ def test_workload_env_preserves_ld_library_path_and_strips_secrets(
     finally:
         svc.close()
 
+
+def test_authenticated_routes(tmp_path, monkeypatch):
+    from ml_orch.core.broker import HttpRuntimeClient
+
+    monkeypatch.setenv("ML_ORCH_RUNTIME_TOKEN", "private-token")
+    monkeypatch.setattr(
+        "ml_orch.node.runtime_service.current_runtime_bundle_sha256", lambda: "b" * 64
+    )
+    proxy, _, _ = setup_job(tmp_path)
+    svc = RuntimeService(tmp_path / "node", proxy)
+    server = svc.http_server()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        for method, path in [
+            ("GET", "healthz"),
+            ("GET", "state"),
+            ("GET", "logs"),
+            ("POST", "jobs"),
+            ("PATCH", "policy"),
+            ("POST", "stop"),
+        ]:
+            for headers in ({}, {"Authorization": "Bearer bad"}):
+                conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                conn.request(method, "/" + path, headers=headers)
+                result = conn.getresponse()
+                assert result.status == 401 and json.loads(result.read()) == {
+                    "message": "unauthorized"
+                }
+                conn.close()
+        base = f"http://127.0.0.1:{server.server_port}"
+        HttpRuntimeClient(
+            base, auth_token="private-token", expected_bundle_sha256="b" * 64
+        ).healthz()
+        with pytest.raises(ConnectionError, match="mismatch"):
+            HttpRuntimeClient(
+                base, auth_token="private-token", expected_bundle_sha256="a" * 64
+            ).healthz()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+        svc.close()

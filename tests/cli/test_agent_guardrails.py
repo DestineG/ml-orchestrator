@@ -168,3 +168,206 @@ def test_transient_error(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(OrchestratorApp, "doctor", refuse)
     call(capsys, "doctor", code=5)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("cleanup", "--stop-running"),
+        ("cleanup", "--purge-cache"),
+        ("cleanup", "--abandon-unknown", "track"),
+        ("reconcile", "--abandon-unknown", "track"),
+        ("grant", "revoke", "g", "--stop-active"),
+    ],
+)
+def test_destructive_requires_human(args, tmp_path, monkeypatch, capsys):
+    sample(tmp_path, monkeypatch, capsys)
+    human(monkeypatch)
+    for extra in ([], ["--agent-mode"]):
+        assert (
+            call(capsys, *args, *extra, code=3)["error"]["code"] == "APPROVAL_REQUIRED"
+        )
+    human(monkeypatch, "n")
+    assert main(list(args)) == 3
+    assert not Path(".ml-orch/control.wal").exists()
+
+
+@pytest.mark.parametrize("changed", ["train.py", "data", "lock", "weights"])
+def test_approved_bytes(changed, tmp_path, monkeypatch, capsys):
+    sample(tmp_path, monkeypatch, capsys, True)
+    monkeypatch.setenv("USE_TOKEN", "1")
+    job = json.loads(Path("job.json").read_bytes())
+    for f in ("data", "lock", "weights"):
+        Path(f).write_text(f)
+    job.update(datasets=["data"], lock_file="lock", initial_weights="weights")
+    Path("job.json").write_text(json.dumps(job))
+    plan = call(capsys, "plan", "job.json")["data"]
+    assert not Path(".ml-orch").exists()
+    human(monkeypatch)
+    assert main(["grant", "create", "job.json", "--max-spend", "2"]) == 0
+    grant = json.loads(capsys.readouterr().out)["grant_id"]
+    Path(changed).write_text("modified")
+    assert (
+        call(capsys, "plan", "job.json")["data"]["plan_digest"] != plan["plan_digest"]
+    )
+    assert (
+        call(capsys, "run", "job.json", "--grant", grant, code=3)["error"]["code"]
+        == "GRANT_REQUIRED"
+    )
+
+
+def test_policy_and_resume_guard(tmp_path, monkeypatch, capsys):
+    sample(tmp_path, monkeypatch, capsys, True)
+    human(monkeypatch)
+    assert main(["grant", "create", "job.json", "--max-spend", "2"]) == 0
+    grant = json.loads(capsys.readouterr().out)["grant_id"]
+    track = call(capsys, "run", "job.json", "--grant", grant)["data"]["track_id"]
+    args = [
+        "policy",
+        track,
+        "--agent-mode",
+        "--authorized-duration-s",
+        "130",
+        "--hard-deadline-s",
+        "190",
+    ]
+    assert call(capsys, *args, code=3)["error"]["code"] == "APPROVAL_REQUIRED"
+    call(capsys, "grant", "revoke", grant)
+    assert call(capsys, *args, code=3)["error"]["code"] == "GRANT_REQUIRED"
+    data = json.loads(Path("targets.json").read_bytes())
+    data["targets"]["offline"]["rates"]["CU"] = 0.01
+    Path("targets.json").write_text(json.dumps(data))
+    assert (
+        "configuration changed"
+        in call(capsys, "resume", track, "--grant", grant, code=3)["error"]["message"]
+    )
+
+
+def test_recipe_before_receipt_and_revalidation(tmp_path, monkeypatch, capsys):
+    from ml_orch.config.loader import load_workflow_config
+    from ml_orch.core import GrantExceededError
+
+    sample(tmp_path, monkeypatch, capsys)
+    Path("data").write_text("original")
+    job = json.loads(Path("job.json").read_bytes())
+    job["datasets"] = ["data"]
+    Path("job.json").write_text(json.dumps(job))
+    app = OrchestratorApp()
+    submit = app.engine.submit_workflow
+
+    def check(spec, **kwargs):
+        assert (app.root / "recipes" / (spec.recipe_digest + ".json")).exists()
+        return submit(spec, **kwargs)
+
+    monkeypatch.setattr(app.engine, "submit_workflow", check)
+    state = app.submit(load_workflow_config("workflow.json"), None, "key")
+    receipt = app.engine._journal.receipts["key"]
+    assert (
+        receipt.input_digests == state.spec.input_digests
+        and receipt.input_digests["first"]
+    )
+    assert receipt.target_config_digest == state.spec.target_config_digest
+    Path("data").write_text("mutated")
+    with pytest.raises(GrantExceededError, match="inputs changed"):
+        app.tick(state.workflow_id)
+    (app.root / "recipes" / (state.spec.recipe_digest + ".json")).unlink()
+    with pytest.raises(ValueError, match="recipe missing"):
+        app.tick(state.workflow_id)
+    cfg = json.loads(Path("targets.json").read_bytes())
+    cfg["targets"]["offline"]["timeout_s"] = 42
+    Path("targets.json").write_text(json.dumps(cfg))
+    with pytest.raises(GrantExceededError, match="configuration changed"):
+        OrchestratorApp().tick(state.workflow_id)
+
+
+def test_free_auto_resume_and_plan_transfer(tmp_path, monkeypatch, capsys):
+    from unittest.mock import Mock
+
+    from ml_orch.contracts.enums import AttemptState
+
+    sample(tmp_path, monkeypatch, capsys)
+    key = call(capsys, "run", "job.json")["data"]["track_id"]
+    app = OrchestratorApp()
+    svc = app.service
+    track = svc.store.snapshot(key)[0]
+    state = replace(
+        svc.get_experiment_state(key),
+        attempt_state=AttemptState.LOST,
+        resume_anchor=track.code_ref,
+    )
+    resume = Mock()
+    monkeypatch.setattr(svc, "resume_experiment", resume)
+    app.try_resume(state)
+    resume.assert_called_once_with(key)
+    svc.create_grant(
+        billing_scope="paid",
+        grant_id="plan",
+        max_spend=1,
+        expires_at_s=time.time() + 1000,
+        note="plan:hash",
+    )
+    assert (
+        "cannot be transferred"
+        in call(capsys, "resume", key, "--grant", "plan", code=3)["error"]["message"]
+    )
+
+
+@pytest.mark.parametrize("prefix", ["Bearer ", "Basic ", "socks5h://me:"])
+def test_split_log_secret(prefix, tmp_path, monkeypatch, capsys):
+    from ml_orch.contracts.runtime_api import LogsResponse
+
+    sample(tmp_path, monkeypatch, capsys)
+    key = call(capsys, "run", "job.json")["data"]["track_id"]
+    app = OrchestratorApp()
+    state = app.service.get_experiment_state(key)
+    chunks = iter([prefix + "abcd", "efgh@host\nsafe\n"])
+
+    def fetch(*args, **kwargs):
+        return LogsResponse("stream", 0, 100, False, next(chunks))
+
+    monkeypatch.setattr(app.service.broker, "call", fetch)
+    app.capture(state)
+    app.capture(state)
+    raw = (app.root / "logs" / (state.attempt_id + ".log")).read_text()
+    assert "safe" in raw and "efgh" not in raw and "abcd" not in raw
+
+
+def test_legacy_paid_tick_requires_grant(tmp_path, monkeypatch, capsys):
+    from ml_orch.config.loader import load_job_config
+    from ml_orch.core import WorkflowNode, WorkflowSpec
+
+    sample(tmp_path, monkeypatch, capsys, True)
+    app = OrchestratorApp()
+    job = load_job_config("job.json")
+    spec, _ = app.packager.prepare_spec_and_inputs(job, app.targets)
+    state = app.engine.submit_workflow(
+        WorkflowSpec((WorkflowNode("job", spec, job.policy, target_id="offline"),))
+    )
+    refused = call(capsys, "workflow", "tick", state.workflow_id, code=3)
+    assert (
+        refused["error"]["code"] == "GRANT_REQUIRED" and not app.service.list_leases()
+    )
+
+
+def test_cleanup_active_exit(tmp_path, monkeypatch, capsys):
+    sample(tmp_path, monkeypatch, capsys)
+    key = call(capsys, "run", "job.json")["data"]["track_id"]
+    report = call(capsys, "cleanup", code=2)["data"]
+    assert report["status"] == "ACTIVE_WORK_REMAINING" and report[
+        "still_running_tracks"
+    ] == [key]
+
+
+def test_atomic_sync_failure_preserves_receipt(tmp_path, monkeypatch):
+    from ml_orch.ops.runner import atomic
+
+    dest = tmp_path / "recipe"
+    dest.write_bytes(b"old")
+
+    def fail(fd):
+        raise OSError("sync failed")
+
+    monkeypatch.setattr("os.fsync", fail)
+    with pytest.raises(OSError, match="sync failed"):
+        atomic(dest, b"new")
+    assert dest.read_bytes() == b"old" and list(tmp_path.iterdir()) == [dest]

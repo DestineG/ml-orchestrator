@@ -78,6 +78,11 @@ class FakeSSH:
         self.terminate()
 
 
+@pytest.fixture(autouse=True)
+def private_home(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+
 class FakeCLI:
     def __init__(self, tmp_path: Path) -> None:
         self.key = tmp_path / "my key"
@@ -372,7 +377,12 @@ def test_bootstrap(tmp_path: Path) -> None:
     payload = ast.literal_eval(
         script.splitlines()[1].removeprefix("cmd,env,cwd=json.loads(")[:-1]
     )
-    assert json.loads(payload) == [list(config.command), {"X": danger}, "/work dir"]
+    cmd, env, cwd = json.loads(payload)
+    assert (
+        env.pop("ML_ORCH_RUNTIME_TOKEN")
+        == p.runtime_client_options("demo")["auth_token"]
+    )
+    assert [cmd, env, cwd] == [list(config.command), {"X": danger}, "/work dir"]
     compile(script, "bootstrap", "exec")
     assert "start_new_session=True" in script and "stdin=subprocess.DEVNULL" in script
 
@@ -990,8 +1000,6 @@ def test_acquire_ambiguous_errors_stay_ambiguous(
         provider.acquire("req-ambig", HardwareRequirement(gpu_model="L4"))
 
 
-
-
 def test_bundle_cold_warm_and_missing(tmp_path: Path) -> None:
     import sys
 
@@ -1014,7 +1022,7 @@ def test_bundle_cold_warm_and_missing(tmp_path: Path) -> None:
         assert input_text and chunk not in " ".join(argv)
         scripts.append(input_text)
         # Run the actual stdin script through rotation, without touching host processes.
-        script = input_text.split("with open('/tmp/ml-orch-node.log'")[0]
+        script = input_text.split("private_dir = tempfile.mkdtemp")[0]
         script = (
             script.replace('Path("/proc")', '(root/"fakeproc")')
             .replace('Path("/dev/nvidia0")', '(root/"gpu")')
@@ -1070,3 +1078,33 @@ if "IdleGuard" in globals():
     with pytest.raises(RuntimeError, match="recycle failed"):
         provider.recycle("demo", cfg)
     assert results[-1] == 1 and len(scripts) == 5
+
+
+def test_runtime_credentials_and_recycle(tmp_path):
+    cli = FakeCLI(tmp_path)
+    cli.sessions = f"[demo] {ENDPOINT} | Hardware: CPU"
+    p = cli.provider
+    cfg = NodeBootstrapConfig(("python3", "-m", "ml_orch.node.runtime_service"))
+    p.bootstrap("demo", cfg)
+    opts = ColabProvider(account_id="research").runtime_client_options("demo")
+    assert len(opts["auth_token"]) == 48 and len(opts["expected_bundle_sha256"]) == 64
+    assert opts["auth_token"] not in str(cli.calls)
+    assert opts["auth_token"] not in p.redactor.text(opts["auth_token"])
+    assert "O_NOFOLLOW" in cli.stdin and "tempfile.mkdtemp" in cli.stdin
+    assert "cmd = bundle_command(" in cli.stdin
+    if os.name == "posix":
+        assert p._metadata("demo").stat().st_mode & 0o777 == 0o600
+    p.recycle("demo", cfg)
+    new = p.runtime_client_options("demo")
+    assert new["auth_token"] != opts["auth_token"]
+    assert new["expected_bundle_sha256"] == opts["expected_bundle_sha256"]
+
+
+def test_paid_zero_and_refusal(tmp_path):
+    with pytest.raises(ValueError):
+        ColabProvider(rates={"T4": 0})
+    cli = FakeCLI(tmp_path)
+    cli.error = "quota exceeded Authorization: Basic abcdefgh"
+    with pytest.raises(TargetUnavailableError) as exc:
+        cli.provider.acquire("req", HardwareRequirement())
+    assert "abcdefgh" not in str(exc.value)

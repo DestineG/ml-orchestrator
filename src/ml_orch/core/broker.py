@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import time
 from collections.abc import Callable
@@ -47,8 +48,10 @@ class HttpRuntimeClient(api.RuntimeServiceClient):
         base_url: str,
         timeout_s: float = 10,
         *,
+        auth_token: str | None = None,
         expected_bundle_sha256: str | None = None,
     ) -> None:
+        self.auth_token = auth_token
         self.expected_bundle_sha256 = expected_bundle_sha256 or os.getenv(
             "ML_ORCH_EXPECTED_BUNDLE_SHA256"
         )
@@ -73,6 +76,8 @@ class HttpRuntimeClient(api.RuntimeServiceClient):
                 "Idempotency-Key": request.idempotency_key,
             }
             data = request.body.to_json()
+        if self.auth_token:
+            headers["Authorization"] = "Bearer " + self.auth_token
         req = Request(self.base_url + path, data, headers, method=method)
         try:
             with build_opener(ProxyHandler({})).open(
@@ -178,7 +183,7 @@ class HttpBroker:
         *,
         remote_port: int = 8080,
         clock: Callable[[], float] = time.monotonic,
-        client_factory: Callable[[str], api.RuntimeServiceClient] = HttpRuntimeClient,
+        client_factory: Callable[..., api.RuntimeServiceClient] = HttpRuntimeClient,
     ) -> None:
         self.resolver: TargetResolver | None = None
         self.provider = provider
@@ -252,7 +257,16 @@ class HttpBroker:
                 try:
                     if force or key not in self.clients:
                         url = provider.connect(lease_id, port, force=force)
-                        self.clients[key] = self.client_factory(url)
+                        options = getattr(provider, "runtime_client_options", None)
+                        kwargs = options(lease_id) if options else {}
+                        if kwargs:
+                            try:
+                                inspect.signature(self.client_factory).bind(
+                                    url, **kwargs
+                                )
+                            except TypeError:
+                                kwargs = {}
+                        self.clients[key] = self.client_factory(url, **kwargs)
                     return operation(self.clients[key])
                 except Exception as exc:
                     if force:
@@ -336,7 +350,9 @@ class HttpBroker:
                 ):
                     t = replace(t, policy=a.pending_policy.body.policy)
                     committed = a.pending_reservation
-                    target = self.resolver.resolve(t.target_id) if self.resolver else None
+                    target = (
+                        self.resolver.resolve(t.target_id) if self.resolver else None
+                    )
                     provider = target.provider if target else self.provider
                     if (
                         provider is not None

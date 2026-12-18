@@ -323,7 +323,10 @@ class Lab:
 
     def reload(self) -> None:
         self.control = LocalControlService(
-            self.provider, self.store, self.root / "control"
+            self.provider,
+            self.store,
+            self.root / "control",
+            require_grant_for_paid=False,
         )
         self.control.register_inputs(self.spec.compute_spec_sha256(), self.code)
 

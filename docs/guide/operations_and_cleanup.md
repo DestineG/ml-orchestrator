@@ -23,12 +23,13 @@ Ctrl+C ends the watcher. Remote attempts may continue. Check status, then use `m
 
 ## Cleanup
 
-Run `ml-orch cleanup --json`. Add --stop-running to request cancellation and --purge-cache to remove supported local caches. Committed artifacts, checkpoints and journals are preserved. Review still_running_tracks and unattributed_remote_leases before leaving the project.
+Run `ml-orch cleanup --json`. Use a human terminal without --json or --agent-mode to confirm --stop-running, --purge-cache, --abandon-unknown or grant revoke --stop-active. Committed artifacts, checkpoints and journals are preserved. Review still_running_tracks and unattributed_remote_leases before leaving the project.
 
 | Status | Exit | Response |
 | --- | --- | --- |
-| CLEAN | 0 | The requested checks passed. Review any intentionally retained work. |
-| UNKNOWN_NEEDS_CHECK | 2 | Absence could not be confirmed. Verify provider inventory, billing and connectivity before retrying. |
+| CLEAN | 0 | No active tracks, residual leases or tunnels remain and paid billing was verified. |
+| ACTIVE_WORK_REMAINING | 2 | Wait for running tracks or stop them in a human terminal. |
+| UNKNOWN_NEEDS_CHECK | 2 | Absence could not be confirmed or paid billing was skipped or unverified. Verify provider inventory, billing and connectivity before retrying. |
 | FAILED | 1 | Inspect failed_items, reconcile and retry cleanup. |
 
 Other commands use 3 for grant or budget refusal, 4 for bad input and 5 for retryable errors. Back off before retrying and retain your request key.

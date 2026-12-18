@@ -44,6 +44,7 @@ from ml_orch.contracts.errors import (
     TargetUnavailableError,
     UnsupportedCapabilityError,
 )
+from ml_orch.ops.redact import SecretRedactor
 
 
 @dataclass(frozen=True)
@@ -126,7 +127,7 @@ _CAPS = ComputeCapabilities(
 _REMOTE = (
     REMOTE_CACHE
     + r'''
-import base64, csv, fcntl, hashlib, json, os, re, signal, shutil, socket, subprocess, tempfile, time, uuid
+import secrets, base64, csv, fcntl, hashlib, json, os, re, signal, shutil, socket, subprocess, tempfile, time, uuid
 from pathlib import Path
 
 host = q["host"]
@@ -179,7 +180,7 @@ def allocate(slots):
     hw = q["hw"]
     for slot in slots:
         if slot["request_id"] == q["request"]:
-            return slot
+            return {k:v for k,v in slot.items() if k not in ("runtime_token","handoff_token")}
     limit = q["memory"]
     if ((hw["min_ram_bytes"] and min(limit or float("inf"),
             os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) < hw["min_ram_bytes"])
@@ -214,7 +215,13 @@ def allocate(slots):
 launcher = """
 import base64, json, os, sys
 payload = os.fsdecode(base64.b64decode(sys.argv[1]))
-with open(payload) as src:
+import stat
+info = os.lstat(payload)
+if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (os.name == "posix" and info.st_mode & 0o077):
+    raise ValueError("unsafe launch payload")
+with os.fdopen(os.open(payload,os.O_RDONLY | getattr(os,"O_NOFOLLOW",0))) as src:
+    if not os.path.samestat(info,os.fstat(src.fileno())):
+        raise ValueError("launch payload replaced")
     cfg = json.load(src)
 os.unlink(payload)
 if cfg["working_dir"]:
@@ -279,8 +286,17 @@ def runtime_port(path, slot, slots):
 
 def bootstrap(path, slot, slots, lock):
     if slot["unit_name"] or slot.get("pid"):
-        return True
+        if slot.get("runtime_token") and slot.get("bundle_sha256") == q.get("sha256"):
+            return True
+        stop(path,slot,recycling=True)
+        slot["unit_name"] = None
+        slot.pop("pid",None)
+        save(path,slot)
     cfg = q["config"]
+    slot["runtime_token"] = cfg["env"]["ML_ORCH_RUNTIME_TOKEN"] = secrets.token_hex(24)
+    slot["bundle_sha256"] = q.get("sha256")
+    if cfg.get("bundle_path"):
+        cfg["command"] = bundle_command(cfg["command"],cfg["bundle_path"])
     slot["bundle_path"] = cfg.get("bundle_path")
     cache = root / "cache" / "inputs"
     if cache.resolve() != cache:
@@ -488,6 +504,8 @@ def recycle(path, slot, slots, lock):
     token = env.get("ML_ORCH_HANDOFF_TOKEN")
     epoch = int(env.get("ML_ORCH_LEASE_EPOCH", "0"))
     if token and slot.get("handoff_token") == token and (slot["unit_name"] or slot.get("pid")):
+        if not slot.get("runtime_token") or slot.get("bundle_sha256") != q.get("sha256"):
+            raise ValueError("runtime mismatch on handoff replay")
         return True
     if token and epoch <= slot.get("epoch", -1) and token != slot.get("handoff_token"):
         raise ValueError("stale handoff")
@@ -536,7 +554,7 @@ def main(lock):
         slots[path] = slot
     op = q["op"]
     if op == "list":
-        return list(slots.values())
+        return [{k:v for k,v in s.items() if k not in ("runtime_token","handoff_token")} for s in slots.values()]
     if op == "acquire":
         return allocate(slots.values())
     for path, slot in slots.items():
@@ -551,10 +569,14 @@ def main(lock):
             inject_bundle(cfg["env"], cfg["bundle_path"], q["sha256"])
         if slot.get("pending") and op in ("bootstrap", "inspect", "release", "recycle"):
             recover_pending(path, slot)
-        if op == "recycle":
-            return recycle(path, slot, slots, lock)
-        if op == "bootstrap":
-            return bootstrap(path, slot, slots, lock)
+        if op in ("bootstrap","recycle"):
+            try:
+                return (recycle if op == "recycle" else bootstrap)(path,slot,slots,lock)
+            except Exception:
+                path.with_suffix(".launch").unlink(missing_ok=True)
+                raise
+        if op == "runtime_options":
+            return {"auth_token":slot.get("runtime_token"),"expected_bundle_sha256":slot.get("bundle_sha256")}
         if op == "exists":
             return {"exists": True, "runtime_port": slot.get("runtime_port")}
         if op == "release":
@@ -643,6 +665,7 @@ class LabSSHProvider:
         tunnel_spawner: Callable[[list[str]], subprocess.Popen[bytes]] = _spawn,
         wait_for_bind: Callable[[subprocess.Popen[bytes], int], None] = _wait_for_bind,
     ) -> None:
+        self.redactor = SecretRedactor()
         self._bootstrap_bundle = bootstrap_bundle
         self._bootstrap_mode = bootstrap_mode
         self.host = host
@@ -788,6 +811,16 @@ class LabSSHProvider:
             time.time(),
             tuple(GPUInfo(i, model, free, True) for i, model, free in devices),
         )
+
+    def runtime_client_options(self, lease_id: str) -> dict[str, str | None]:
+        options = self._rpc("runtime_options", lease=lease_id)
+        if not options or not options.get("auth_token"):
+            raise TargetUnavailableError("runtime credentials unavailable")
+        self.redactor.register(options["auth_token"])
+        return {
+            "auth_token": options["auth_token"],
+            "expected_bundle_sha256": options["expected_bundle_sha256"],
+        }
 
     def _bundle_args(
         self, lease_id: str, config: NodeBootstrapConfig

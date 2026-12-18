@@ -87,7 +87,7 @@ def test_offline(tmp_path, monkeypatch, capsys):
     assert call(capsys, "logs", track, "--tail-lines", "1")["data"]["truncated"]
     call(capsys, "advise", track)
     call(capsys, "reconcile", "--track", track)
-    call(capsys, "cleanup", "--purge-cache")
+    call(capsys, "cleanup", "--purge-cache", code=3)
     call(capsys, "conformance", "--builtin-mock")
     assert call(capsys, "agent-skill")["data"] == (
         Path(__file__).resolve().parents[2] / "docs/agent/SKILL.md"
@@ -144,7 +144,10 @@ def test_cleanup_codes(tmp_path, monkeypatch, capsys, status, code):
     sample(tmp_path, monkeypatch, capsys)
     args = []
     if code == 1:
-        args = ["--abandon-unknown", "missing"]
+        human(monkeypatch)
+        assert main(["cleanup", "--abandon-unknown", "missing"]) == 1
+        assert json.loads(capsys.readouterr().out)["status"] == status.value
+        return
     else:
 
         def unavailable(self):

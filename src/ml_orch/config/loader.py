@@ -104,7 +104,20 @@ def load_targets_config(path: str | Path) -> TargetsConfig:
         for key, target in data["targets"].items():
             if isinstance(target, dict) and isinstance(target.get("profile"), dict):
                 target["profile"].setdefault("target_id", key)
-    return TargetsConfig.from_dict(data)
+    cfg = TargetsConfig.from_dict(data)
+    _validate_targets(cfg)
+    return cfg
+
+
+def _validate_targets(cfg: TargetsConfig) -> None:
+    for t in cfg.targets.values():
+        if (
+            t.compute_type in ("lab_ssh", "colab")
+            and cfg.storages[t.storage].type == "local_dir"
+        ):
+            raise ValueError("remote compute cannot use local_dir storage")
+        if t.compute_type == "colab" and any(v <= 0 for v in (t.rates or {}).values()):
+            raise ValueError("Colab rates must be positive")
 
 
 def load_job_config(path: str | Path) -> JobConfig:
@@ -195,6 +208,7 @@ def _storage(
 def build_execution_targets(
     cfg: TargetsConfig,
 ) -> tuple[list[ExecutionTarget], dict[str, TargetProfile], list[str]]:
+    _validate_targets(cfg)
     targets = []
     profiles = {}
     secrets: list[str] = []

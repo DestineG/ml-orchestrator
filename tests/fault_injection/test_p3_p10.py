@@ -670,7 +670,7 @@ spec = ExperimentSpec.from_json((root / "spec").read_bytes())
 policy = ExperimentPolicy.from_json((root / "policy").read_bytes())
 code = ObjectRef.from_json((root / "code").read_bytes())
 provider = MockComputeProvider(balance=5, drop_next_acquire_response=True)
-control = LocalControlService(provider, LocalDirBackend(root / "objects"), root / "control")
+control = LocalControlService(provider, LocalDirBackend(root / "objects"), root / "control", require_grant_for_paid=False)
 control.register_inputs(spec.compute_spec_sha256(), code)
 (root / sys.argv[2]).touch()
 deadline = time.monotonic() + 15

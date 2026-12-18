@@ -300,6 +300,7 @@ def test_local_control_service_manages_colab_gdrive_and_lab_ssh_targets(
         local_dir = LocalDirBackend(tmp_path / "lab_objects")
 
         svc = LocalControlService(
+            require_grant_for_paid=False,
             state_dir=tmp_path / "control_state",
             targets=[
                 ExecutionTarget("colab-gdrive", colab, gdrive),
@@ -359,6 +360,7 @@ def test_colab_gdrive_end_to_end_gpu_model_restart_preemption_and_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     key = tmp_path / "id_ed25519"
     key.write_text("private", encoding="utf-8")
     (tmp_path / "id_ed25519.pub").write_text("ssh-ed25519 AAAA", encoding="utf-8")
@@ -469,12 +471,14 @@ pathlib.Path(os.environ["JOB_RESULT_FILE"]).write_text(
         try:
             colab1 = ColabProvider(
                 account_id="acct-l4",
+                bootstrap_mode="system_only",
                 key_path=key,
                 runner=_cli,
                 spawner=_spawn,
             )
             state_dir = tmp_path / "control_state"
             svc1 = LocalControlService(
+                require_grant_for_paid=False,
                 state_dir=state_dir,
                 targets=[
                     ExecutionTarget(
@@ -515,11 +519,13 @@ pathlib.Path(os.environ["JOB_RESULT_FILE"]).write_text(
             colab1.disconnect(next(iter(sessions)))
             colab2 = ColabProvider(
                 account_id="acct-l4",
+                bootstrap_mode="system_only",
                 key_path=key,
                 runner=_cli,
                 spawner=_spawn,
             )
             svc2 = LocalControlService(
+                require_grant_for_paid=False,
                 state_dir=state_dir,
                 targets=[
                     ExecutionTarget(
@@ -690,6 +696,10 @@ for _ in range(300):
         lid = q["lease"]
         if lid not in slots:
             return subprocess.CompletedProcess(argv, 0, "null", "")
+        if op == "runtime_options":
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"auth_token": "fixture", "expected_bundle_sha256": None}), ""
+            )
         if op == "exists":
             return subprocess.CompletedProcess(argv, 0, "true", "")
         if op == "bootstrap":
@@ -716,6 +726,7 @@ for _ in range(300):
             tunnel_spawner=_lab_spawn,
         )
         svc = LocalControlService(
+            require_grant_for_paid=False,
             state_dir=tmp_path / "control_state",
             targets=[
                 ExecutionTarget(

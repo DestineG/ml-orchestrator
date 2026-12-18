@@ -7,6 +7,7 @@ import codecs
 import ctypes
 import errno
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -1498,7 +1499,11 @@ class RuntimeService:
         self, host: str = "127.0.0.1", port: int = 0
     ) -> ThreadingHTTPServer:
         service = self
+        runtime_token = os.getenv("ML_ORCH_RUNTIME_TOKEN")
         bundle_sha = current_runtime_bundle_sha256()
+
+        class Unauthorized(Exception):
+            pass
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:
@@ -1545,6 +1550,11 @@ class RuntimeService:
 
             def _handle(self) -> None:
                 try:
+                    if runtime_token and not hmac.compare_digest(
+                        self.headers.get("Authorization", "").encode(),
+                        ("Bearer " + runtime_token).encode(),
+                    ):
+                        raise Unauthorized
                     result = self._route()
                     status = 202 if isinstance(result, StartJobResponse) else 200
                     raw = result.to_json()
@@ -1554,6 +1564,9 @@ class RuntimeService:
                 except (ValueError, TypeError, OverflowError) as bad:
                     status = 400
                     raw = canonical_json({"message": str(bad)[:1024]})
+                except Unauthorized:
+                    status = 401
+                    raw = canonical_json({"message": "unauthorized"})
                 except OSError:
                     status = 503
                     raw = canonical_json({"message": "runtime unavailable"})

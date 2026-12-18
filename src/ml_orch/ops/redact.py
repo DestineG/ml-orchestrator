@@ -1,20 +1,22 @@
 """Scrub untrusted text before it reaches diagnostics."""
 
+import os
 import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
 _MASK = "[REDACTED]"
-_NAMES = r"(?:refresh[_-]?token|client[_-]?secret|access[_-]?token|token|password|api[_-]?key|secret|authorization|private[_-]?key|ML_ORCH_DRIVE_JSON|ML_ORCH_STORAGE_TOKEN)"
+_NAMES = r"(?:credential|handoff|cookie|signed[_-]?url|refresh[_-]?token|client[_-]?secret|access[_-]?token|token|password|api[_-]?key|secret|authorization|private[_-]?key|ML_ORCH_DRIVE_JSON|ML_ORCH_STORAGE_TOKEN)"
 _KEY = re.compile(rf"(?:^|[_-]){_NAMES}$", re.IGNORECASE)
 _PATTERN = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
     r"|ML_ORCH_DRIVE_JSON[\"']?\s*[:=]\s*[\s\S]*"
+    r"|\bBasic\s+[A-Za-z0-9+/=]{6,}"
     r"|\bBearer\s+[^\s,\"']+"
     r"|(?<![\w])(?:ya29\.|1//|hf_|ghp_|github_pat_|sk-|AIza)[\w./+=~-]+"
-    rf"|{_NAMES}[\"']?\s*[:=]\s*(?:\"(?:\\.|[^\"\\])*\"|'[^']*'|Bearer\s+\S+|[^\s&,;]+)"
+    rf"|{_NAMES}[\"']?\s*[:=]\s*(?:\"(?:\\.|[^\"\\])*\"|'[^']*'|(?:Bearer|Basic)\s+\S+|[^\s&,;]+)"
     rf"|--?{_NAMES}\s+(?:\"[^\"]*\"|'[^']*'|[^\s]+)"
-    r"|https?://[^\s/]+@[^\s/]+",
+    r"|[a-z][a-z0-9+.-]*://[^\s/]+@[^\s/]+",
     re.IGNORECASE,
 )
 _FLAG = re.compile(rf"(?:^|\s)--?{_NAMES}(?:\s|=|$)", re.IGNORECASE)
@@ -23,6 +25,18 @@ _FLAG = re.compile(rf"(?:^|\s)--?{_NAMES}(?:\s|=|$)", re.IGNORECASE)
 class SecretRedactor:
     def __init__(self, extra_secrets: Iterable[str] = ()):
         self._values = set(filter(None, extra_secrets))
+
+    def register_environment(self) -> None:
+        self.register(
+            *(
+                v
+                for k, v in os.environ.items()
+                if len(v) >= 6
+                and v.strip().lower()
+                not in {"0", "1", "true", "false", "yes", "no", "none", "null"}
+                and detect_suspicious_secrets({k: v})
+            )
+        )
 
     def register(self, *values: str) -> None:
         self._values.update(filter(None, values))
@@ -35,8 +49,8 @@ class SecretRedactor:
     def redact_data(self, obj: Any) -> Any:
         if isinstance(obj, Mapping):
             return {
-                self.redact_text(str(k)): _MASK
-                if _KEY.search(str(k))
+                k: _MASK
+                if re.search(_NAMES, str(k), re.IGNORECASE)
                 else self.redact_data(v)
                 for k, v in obj.items()
             }

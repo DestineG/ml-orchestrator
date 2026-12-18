@@ -147,7 +147,8 @@ class MemoryStorage(StorageBackend):
 
 
 class Rig:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, require_grant: bool = False) -> None:
+        self.require_grant = require_grant
         self.path = path
         self.provider = MockComputeProvider(balance=10)
         self.storage = MemoryStorage()
@@ -203,6 +204,7 @@ class Rig:
             self.provider,
             self.storage,
             self.path,
+            require_grant_for_paid=self.require_grant,
             input_resolver=lambda spec: (self.code, (), None),
         )
         service.broker.clock = lambda: self.now
@@ -243,8 +245,8 @@ class Rig:
 
 
 @pytest.fixture
-def rig(tmp_path: Path) -> Iterator[Rig]:
-    r = Rig(tmp_path)
+def rig(tmp_path: Path, require_grant: bool) -> Iterator[Rig]:
+    r = Rig(tmp_path, require_grant)
 
     class Handler(BaseHTTPRequestHandler):
         def respond(self, msg: Message, status: int = 200) -> None:
@@ -922,7 +924,9 @@ def test_shared_scope_free_and_colliding_ids(rig: Rig) -> None:
         extra_target(rig, "b"),
         extra_target(rig, "c", free=True),
     )
-    s = LocalControlService(state_dir=rig.path / "multi", targets=[a, b, c])
+    s = LocalControlService(
+        require_grant_for_paid=False, state_dir=rig.path / "multi", targets=[a, b, c]
+    )
     digest = rig.spec.compute_spec_sha256()
     for target in (a, b, c):
         s.register_inputs(digest, rig.code, target_id=target.target_id)
@@ -967,7 +971,9 @@ def test_drain_release_remove(rig: Rig) -> None:
         s.remove_target("default")
     assert s.reconcile_track(key).lease_state is L.RELEASED
     assert s.remove_target("default").state is TargetState.REMOVED
-    restarted = LocalControlService(state_dir=rig.path, targets=[])
+    restarted = LocalControlService(
+        require_grant_for_paid=False, state_dir=rig.path, targets=[]
+    )
     assert restarted.list_targets()[0].state is TargetState.REMOVED
     with pytest.raises(ValueError):
         restarted.add_target(target)
@@ -977,7 +983,9 @@ def test_missing_target_restart(rig: Rig) -> None:
     key = rig.start().track_id
     old = rig.service.store.current(key)
     b = extra_target(rig, "free", free=True)
-    s = LocalControlService(state_dir=rig.path, targets=[b])
+    s = LocalControlService(
+        require_grant_for_paid=False, state_dir=rig.path, targets=[b]
+    )
     for op in (
         s.get_experiment_state,
         s.poll_track,
@@ -1221,7 +1229,9 @@ def test_reject_live_target_replacement_and_identity_mismatch(tmp_path: Path) ->
     with pytest.raises(ValueError, match="already registered"):
         ctl.add_target(ExecutionTarget("t1", p1, s1, billing_scope="shared:CU"))
     # Restart with a different account under the SAME explicit billing_scope must be rejected.
-    ctl2 = LocalControlService(state_dir=tmp_path / "ctl", targets=[])
+    ctl2 = LocalControlService(
+        require_grant_for_paid=False, state_dir=tmp_path / "ctl", targets=[]
+    )
     with pytest.raises(ValueError, match="mismatch"):
         ctl2.add_target(ExecutionTarget("t1", p2, s1, billing_scope="shared:CU"))
 
@@ -1298,3 +1308,20 @@ def test_acquire_target_unavailable_releases_budget_and_fails_cleanly(
     assert attempt.state is A.FAILED and attempt.detached
 
 
+@pytest.mark.parametrize("legacy", [True, False])
+def test_broker_forwards_lease_options(rig, monkeypatch, legacy):
+    from ml_orch.core.broker import HttpRuntimeClient
+
+    options = {"auth_token": "fixture-token", "expected_bundle_sha256": "a" * 64}
+    monkeypatch.setattr(
+        rig.provider, "runtime_client_options", lambda key: options, raising=False
+    )
+    broker = rig.service.broker
+    if legacy:
+        broker.client_factory = lambda url: HttpRuntimeClient(url)
+    key = rig.provider.acquire("req", rig.spec.hardware).lease_id
+    client = broker.call(key, lambda c: c)
+    assert client.auth_token == (None if legacy else options["auth_token"])
+    assert client.expected_bundle_sha256 == (
+        None if legacy else options["expected_bundle_sha256"]
+    )

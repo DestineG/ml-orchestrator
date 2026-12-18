@@ -10,6 +10,7 @@ from ml_orch.contracts.enums import AttemptState as A
 from ml_orch.contracts.enums import BillingUnit, TargetState
 from ml_orch.contracts.enums import LeaseState as L
 from ml_orch.contracts.enums import ProviderInstanceState as P
+from ml_orch.contracts.errors import TargetUnavailableError
 from ml_orch.core._locks import exclusive_file_lock
 from ml_orch.core.local_service import LocalControlService
 from ml_orch.core.state_machines import AttemptStateMachine
@@ -18,6 +19,7 @@ from .redact import SecretRedactor
 
 
 class CleanupStatus(str, Enum):
+    ACTIVE_WORK_REMAINING = "ACTIVE_WORK_REMAINING"
     CLEAN = "CLEAN"
     UNKNOWN_NEEDS_CHECK = "UNKNOWN_NEEDS_CHECK"
     FAILED = "FAILED"
@@ -49,13 +51,16 @@ def _stop(service: LocalControlService, report: CleanupReport) -> None:
     # Dequeue successors first so a completing predecessor cannot request reuse for them.
     tracks = sorted(
         service.list_tracks(),
-        key=lambda t: (
-            service.get_experiment_state(t.track_id).attempt_state != A.PENDING
-        ),
+        key=lambda t: service.store.state(t.track_id).attempt_state != A.PENDING,
     )
     for track in tracks:
         key = track.track_id
-        state = service.get_experiment_state(key)
+        try:
+            service.resolve(track.target_id)
+        except TargetUnavailableError:
+            report.unknown_items.append(f"unavailable target {track.target_id}")
+            continue
+        state = service.store.state(key)
         if AttemptStateMachine.is_terminal(
             state.attempt_state
         ) or state.lease_state in (L.ALLOCATION_UNKNOWN, L.UNKNOWN):
@@ -90,6 +95,11 @@ def _release(service: LocalControlService, report: CleanupReport) -> None:
         if lease.state not in (L.IDLE, L.RECYCLING, L.RELEASE_PENDING):
             continue
         try:
+            service.resolve(lease.target_id)
+        except TargetUnavailableError:
+            report.unknown_items.append(f"unavailable target {lease.target_id}")
+            continue
+        try:
             with service.store.lock:
                 current = service.store.data.leases[request]
                 if current.state in (L.IDLE, L.RECYCLING):
@@ -118,6 +128,13 @@ def _release(service: LocalControlService, report: CleanupReport) -> None:
             )
 
 
+def _live(value: Any) -> bool:
+    if isinstance(value, (list, tuple, set)):
+        return any(map(_live, value))
+    proc = getattr(value, "process", value)
+    return proc.poll() is None if hasattr(proc, "poll") else bool(proc)
+
+
 def _verify(
     service: LocalControlService,
     report: CleanupReport,
@@ -127,7 +144,11 @@ def _verify(
     active: set[tuple[str, str]] = set()
     tunnels = set(service.broker.clients)
     for track in service.list_tracks():
-        state = service.get_experiment_state(track.track_id)
+        try:
+            service.resolve(track.target_id)
+        except TargetUnavailableError:
+            report.unknown_items.append(f"unavailable target {track.target_id}")
+        state = service.store.state(track.track_id)
         if state.attempt_state in (A.UNKNOWN, A.FROZEN_CONFLICT):
             report.unknown_items.append(f"{state.attempt_state.value} {track.track_id}")
         elif (
@@ -162,6 +183,7 @@ def _verify(
 
     for record in service.list_targets():
         if record.state == TargetState.REMOVED:
+            report.unknown_items.append(f"removed target {record.target_id}")
             continue
         name = record.target_id
         expected = {key for target, key in active if target == name}
@@ -178,7 +200,11 @@ def _verify(
                 if (name, key) not in tunnels:
                     service.broker.disconnect(key, target_id=name)
                     provider.disconnect(key)
-            if any(getattr(provider, "tunnels", {}).values()):
+            if any(
+                _live(v)
+                for attr in ("tunnels", "_tunnels")
+                for v in (getattr(provider, attr, None) or {}).values()
+            ):
                 report.unknown_items.append(f"remaining tunnels {name}")
             if expected - remote:
                 report.unknown_items.append(f"incomplete inventory {name}")
@@ -187,10 +213,12 @@ def _verify(
                     report.unknown_items.append(f"verify {name}/{key}")
         except Exception:  # noqa: BLE001 - isolate opaque provider failures
             report.unknown_items.append(f"inventory {name}")
+        if not verify_billing and record.billing_unit != BillingUnit.NONE:
+            report.unknown_items.append(f"billing skipped {name}")
         if verify_billing and record.billing_unit != BillingUnit.NONE:
             try:
                 bill = provider.get_billing()
-                if bill is None:
+                if bill is None or bill.billing_unit != record.billing_unit:
                     raise ValueError
                 report.billing_checks[name] = {
                     "active_assignments": bill.active_assignments,
@@ -247,6 +275,13 @@ def run_cleanup(
     elif report.unknown_items or report.unattributed_remote_leases:
         report.status = CleanupStatus.UNKNOWN_NEEDS_CHECK
         report.exit_code = 2
+    elif report.still_running_tracks:
+        report.status = CleanupStatus.ACTIVE_WORK_REMAINING
+        report.exit_code = 2
+    if report.still_running_tracks:
+        report.next_actions.append(
+            "Wait for active tracks or stop them in a human terminal"
+        )
     if report.exit_code:
         report.next_actions.extend(
             [

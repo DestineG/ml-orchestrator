@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import shlex
+import sys
 import tempfile
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -233,6 +235,21 @@ def workflow_result(
 
 def dispatch(a: argparse.Namespace, out: Output) -> int:
     cmd = a.command
+    destructive = any(
+        getattr(a, flag, False)
+        for flag in ("abandon_unknown", "stop_running", "purge_cache", "stop_active")
+    )
+    if destructive and (
+        a.agent
+        or out.machine
+        or not sys.stdin.isatty()
+        or not out.confirm(f"Confirm destructive {cmd} operation?")
+    ):
+        return out.finish(
+            3,
+            "APPROVAL_REQUIRED",
+            "Destructive actions require interactive confirmation",
+        )
     if cmd == "init":
         out.data = init(Path(a.dir))
         return out.finish()
@@ -314,7 +331,17 @@ def dispatch(a: argparse.Namespace, out: Output) -> int:
         app.capture(svc.get_experiment_state(a.id))
         out.data = logs(a, app.root, out)
     elif cmd == "policy":
-        policy = svc.store.snapshot(a.id)[0].policy
+        record = svc.store.snapshot(a.id)[0]
+        policy = record.policy
+        approval = app.grant(record.grant_id) if record.grant_id else None
+        if svc.resolve(
+            record.target_id
+        ).provider.capabilities().billing_unit != BillingUnit.NONE and (
+            not approval or approval.revoked or approval.expires_at_s <= time.time()
+        ):
+            return out.finish(
+                3, "GRANT_REQUIRED", "Paid policy changes require an active grant"
+            )
         new = replace(
             policy,
             authorized_duration_s=a.authorized_duration_s,
@@ -322,22 +349,43 @@ def dispatch(a: argparse.Namespace, out: Output) -> int:
             max_cu=policy.max_cu if a.max_cu is None else a.max_cu,
             max_usd=policy.max_usd if a.max_usd is None else a.max_usd,
         )
+        if (
+            a.agent
+            and approval
+            and (approval.note or "").startswith("plan:")
+            and any(
+                (getattr(new, k) or 0) > (getattr(policy, k) or 0)
+                for k in (
+                    "authorized_duration_s",
+                    "hard_deadline_s",
+                    "max_cu",
+                    "max_usd",
+                )
+            )
+        ):
+            return out.finish(
+                3, "APPROVAL_REQUIRED", "Increasing plan limits requires human approval"
+            )
         out.data = svc.update_policy(a.id, new).to_dict()
     elif cmd == "stop":
         out.data = svc.stop_experiment(a.id).to_dict()
     elif cmd == "resume":
         record = svc.store.snapshot(a.id)[0]
         dest = svc.resolve(a.target or record.target_id)
-        if dest.provider.capabilities().billing_unit != BillingUnit.NONE:
-            if not a.grant:
-                raise BudgetExceededError("resume requires --grant")
+        if (
+            dest.provider.capabilities().billing_unit != BillingUnit.NONE
+            and not a.grant
+        ):
+            raise BudgetExceededError("resume requires --grant")
+        if a.grant:
             approval = app.grant(a.grant)
             if (
                 approval.note
                 and approval.note.startswith("plan:")
                 and record.grant_id != a.grant
             ):
-                raise BudgetExceededError("plan grant cannot be transferred")
+                raise BudgetExceededError("grant: plan grant cannot be transferred")
+        app.verify_config(record.workflow_id)
         state = svc.resume_experiment(
             a.id,
             target_id=a.target,
@@ -373,7 +421,7 @@ def dispatch(a: argparse.Namespace, out: Output) -> int:
         out.data = report.to_dict()
         if report.status != CleanupStatus.CLEAN:
             return out.finish(
-                2 if report.status == CleanupStatus.UNKNOWN_NEEDS_CHECK else 1,
+                report.exit_code,
                 report.status.value,
                 report.status.value,
             )

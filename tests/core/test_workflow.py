@@ -254,6 +254,7 @@ def setup_targets(
             ExecutionTarget("a", r.provider, left),
             ExecutionTarget("b", other, right),
         ],
+        require_grant_for_paid=False,
     )
     for key in ("a", "b"):
         service.register_inputs(r.spec.compute_spec_sha256(), r.code, target_id=key)
@@ -787,7 +788,9 @@ def test_advisor_waits_for_reattachment(rig: Rig) -> None:
     node = replace(root(rig), candidate_targets=("b",))
     key = WorkflowEngine(service).submit_workflow(WorkflowSpec((node,))).workflow_id
     restarted = LocalControlService(
-        state_dir=rig.path / "multi", targets=[service.resolve("a")]
+        state_dir=rig.path / "multi",
+        targets=[service.resolve("a")],
+        require_grant_for_paid=False,
     )
     engine = WorkflowEngine(restarted, advisor=RightSizingAdvisor(restarted))
     assert engine.tick_workflow(key).status is WorkflowStatus.PENDING
@@ -890,4 +893,3 @@ def test_workflow_failover_and_retry_on_acquire_target_unavailable(rig: Rig) -> 
     retried = engine.tick_workflow(wf_single)
     assert retried.nodes["solo"].status is NodeStatus.RUNNING
     assert retried.nodes["solo"].target_id == "a"
-

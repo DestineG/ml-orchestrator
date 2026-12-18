@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import stat
 import tarfile
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
@@ -34,8 +35,14 @@ _IGNORE = (
     "*.wal",
     "input_upload_index.*",
     "input_staging",
+    ".ml_orch",
+    "runtime_credentials",
     "*.pem",
     "id_rsa",
+    "id_ecdsa",
+    "*.key",
+    "*.p12",
+    "*.pfx",
     "id_ed25519",
 )
 _LOCKS = (
@@ -48,12 +55,23 @@ _LOCKS = (
 )
 
 
+def _unsafe(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return False
+    return (
+        stat.S_ISLNK(st.st_mode)
+        or getattr(path, "is_junction", lambda: False)()
+        or bool(
+            getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        )
+        or (stat.S_ISREG(st.st_mode) and st.st_nlink > 1)
+    )
+
+
 def _check(path: Path) -> None:
-    if (
-        ".." in path.parts
-        or path.is_symlink()
-        or any(p.is_symlink() for p in path.parents)
-    ):
+    if ".." in path.parts or _unsafe(path) or any(_unsafe(p) for p in path.parents):
         raise ValueError("unsafe input path")
 
 
@@ -87,11 +105,11 @@ def pack_code_tar(
     patterns = [*_IGNORE, *ignore_patterns]
     if ignore.exists() or ignore.is_symlink():
         patterns.extend(_patterns(ignore))
-    files: dict[str, Path] = {}
+    files: dict[str, tuple[Path, os.stat_result]] = {}
 
     def collect(path: Path) -> None:
         name = path.relative_to(root).as_posix()
-        if path.is_symlink() or "\\" in name or ":" in name or ".." in name.split("/"):
+        if _unsafe(path) or "\\" in name or ":" in name or ".." in name.split("/"):
             raise ValueError("unsafe archive member")
         if path.resolve() == dest_tar.resolve() or any(
             fnmatchcase(value.lower(), pattern.lower())
@@ -103,7 +121,7 @@ def pack_code_tar(
             for child in path.iterdir():
                 collect(child)
         elif path.is_file():
-            files[name] = path
+            files[name] = path, path.lstat()
         else:
             raise ValueError("non-regular archive member")
 
@@ -116,10 +134,23 @@ def pack_code_tar(
         raise ValueError("no packable files")
     dest_tar.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(dest_tar, "w", format=tarfile.PAX_FORMAT) as archive:
-        for name, path in sorted(files.items()):
+        for name, (path, expected) in sorted(files.items()):
             info = tarfile.TarInfo(name)
-            info.size = path.stat().st_size
-            with path.open("rb") as stream:
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_BINARY", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            with os.fdopen(os.open(path, flags), "rb") as stream:
+                actual = os.fstat(stream.fileno())
+                if (
+                    not stat.S_ISREG(actual.st_mode)
+                    or actual.st_nlink != 1
+                    or not os.path.samestat(expected, actual)
+                ):
+                    raise ValueError("unsafe archive member changed")
+                info.size = actual.st_size
                 archive.addfile(info, stream)
     return dest_tar, _digest(dest_tar), dest_tar.stat().st_size
 
@@ -127,7 +158,10 @@ def pack_code_tar(
 class TargetInputs(dict[str, Inputs]):
     """Index by target ID. Only requested targets incur remote I/O."""
 
-    def __init__(self, loaders: dict[str, Callable[[], Inputs]]):
+    def __init__(
+        self, loaders: dict[str, Callable[[], Inputs]], digests: dict[str, Any]
+    ):
+        self.digests = digests
         super().__init__()
         self.loaders = loaders
 
@@ -176,17 +210,20 @@ class InputPackager:
         uri_prefix: str,
         *,
         packaging: ObjectPackaging,
+        expected_digest: str | None = None,
     ) -> tuple[ObjectRef, bool]:
         local_path = Path(local_path)
-        _check(local_path)
-        digest = _digest(local_path)
-        size = local_path.stat().st_size
-        key = json.dumps([target.storage_namespace_id, digest, packaging.value])
-        storage = target.storage
         with (
             self.index.with_suffix(".lock").open("a+b") as handle,
             exclusive_file_lock(handle),
         ):
+            _check(local_path)
+            digest = _digest(local_path)
+            if expected_digest and digest != expected_digest:
+                raise ValueError("input changed after preparation")
+            size = local_path.stat().st_size
+            key = json.dumps([target.storage_namespace_id, digest, packaging.value])
+            storage = target.storage
             index = (
                 loads_strict_json(self.index.read_bytes())
                 if self.index.exists()
@@ -224,7 +261,23 @@ class InputPackager:
 
     def prepare_spec_and_inputs(
         self, job: JobConfig, targets: Sequence[ExecutionTarget]
-    ) -> tuple[ExperimentSpec, dict[str, Inputs]]:
+    ) -> tuple[ExperimentSpec, TargetInputs]:
+        with (
+            self.index.with_suffix(".lock").open("a+b") as handle,
+            exclusive_file_lock(handle),
+        ):
+            return self._prepare(job, targets)
+
+    @staticmethod
+    def offline_digests(job: JobConfig) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory() as tmp:
+            pack = InputPackager(tmp)
+            _, staged = pack.prepare_spec_and_inputs(job, ())
+            return staged.digests
+
+    def _prepare(
+        self, job: JobConfig, targets: Sequence[ExecutionTarget]
+    ) -> tuple[ExperimentSpec, TargetInputs]:
         self.staging.mkdir(exist_ok=True)
         source = Path(job.code_dir or job.code_file or "")
         if (job.code_file and not source.is_file()) or (
@@ -251,7 +304,9 @@ class InputPackager:
                     ignore_patterns=patterns if code else (),
                 )
                 dest = self.staging / (digest + ".tar")
-                os.replace(archive, dest)
+                _check(dest)
+                if not dest.exists() or _digest(dest) != digest:
+                    os.replace(archive, dest)
                 return dest, ObjectPackaging.TAR, digest
 
         code = stage(source, True)
@@ -271,6 +326,21 @@ class InputPackager:
                     assert stream is not None
                     lock = hashlib.sha256(stream.read()).hexdigest()
                     break
+        if job.lock_file:
+            _check(Path(job.lock_file))
+            lock = _digest(Path(job.lock_file))
+        digests = {
+            "code": code[2],
+            "lock": lock,
+            "datasets": [
+                v.sha256 if isinstance(v, ObjectRef) else v[2] for v in datasets
+            ],
+            "initial_weights": weights.sha256
+            if isinstance(weights, ObjectRef)
+            else weights[2]
+            if weights
+            else None,
+        }
         spec = ExperimentSpec(
             code[2],
             job.dataset_version,
@@ -295,9 +365,9 @@ class InputPackager:
                 if isinstance(item, ObjectRef):
                     return item
                 path, kind, digest = item
-                if _digest(path) != digest:
-                    raise ValueError("input changed after preparation")
-                return self.ensure_uploaded(target, path, "inputs", packaging=kind)[0]
+                return self.ensure_uploaded(
+                    target, path, "inputs", packaging=kind, expected_digest=digest
+                )[0]
 
             return (
                 upload(code),
@@ -308,7 +378,7 @@ class InputPackager:
         def loader(target: ExecutionTarget) -> Callable[[], Inputs]:
             return lambda: resolve(target)
 
-        inputs = TargetInputs({t.target_id: loader(t) for t in targets})
+        inputs = TargetInputs({t.target_id: loader(t) for t in targets}, digests)
         self._prepared[spec.compute_spec_sha256()] = inputs
         return spec, inputs
 

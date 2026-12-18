@@ -77,13 +77,17 @@ CACHE_LIMIT = 1024 * 1024
 
 def atomic(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-        tmp = Path(stream.name)
-        stream.write(data)
+    tmp = None
     try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            tmp = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(tmp, path)
     finally:
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 class _MockRuntime:
@@ -216,14 +220,13 @@ class OrchestratorApp:
         )
         self.root = Path(self.config.state_dir)
         self.redactor = redactor or SecretRedactor()
-        self.redactor.register(
-            *(v for k, v in os.environ.items() if detect_suspicious_secrets({k: v}))
-        )
+        self.redactor.register_environment()
         for storage in self.config.storages.values():
             ref = storage.credential_ref or ""
             if ref.startswith("env:"):
                 self.redactor.register(os.getenv(ref[4:], ""))
         self.cursors: dict[str, tuple[str, int]] = {}
+        self.partial_lines: dict[str, str | None] = {}
 
     def compute(self, key: str) -> ComputeProvider:
         t = self.config.targets[key]
@@ -261,6 +264,9 @@ class OrchestratorApp:
     def targets(self) -> list[ExecutionTarget]:
         targets, _, secrets = build_execution_targets(self.config)
         self.redactor.register(*secrets)
+        for target in targets:
+            if isinstance(target.provider, (ColabProvider, LabSSHProvider)):
+                target.provider.redactor = self.redactor
         return [
             replace(t, provider=self.compute(t.target_id), billing_scope="")
             if isinstance(t.provider, MockComputeProvider)
@@ -277,12 +283,13 @@ class OrchestratorApp:
         service = LocalControlService(
             state_dir=self.root,
             targets=self.targets,
+            require_grant_for_paid=True,
             target_input_resolver=self.packager.target_input_resolver,
         )
-        service.broker.client_factory = lambda url: (
+        service.broker.client_factory = lambda url, **options: (
             _MockRuntime(service, url)
             if url.startswith("mock://")
-            else HttpRuntimeClient(url)
+            else HttpRuntimeClient(url, **options)
         )
         for target in self.targets:
             p = target.provider
@@ -478,6 +485,7 @@ class OrchestratorApp:
                 {
                     "node_id": n.node_id,
                     "hardware": j.hardware.to_dict(),
+                    "input_digests": InputPackager.offline_digests(j),
                     "targets": options,
                     "hard_deadline_s": j.policy.hard_deadline_s,
                     "relay_after": n.relay_after,
@@ -502,7 +510,7 @@ class OrchestratorApp:
         try:
             return self.service.get_grant(key)
         except KeyError:
-            raise GrantExceededError("unknown grant") from None
+            raise GrantExceededError("grant: unknown grant") from None
 
     def mint(
         self,
@@ -539,7 +547,7 @@ class OrchestratorApp:
             and grant.note.startswith("plan:")
             and grant.note != "plan:" + plan["plan_digest"]
         ):
-            raise GrantExceededError("grant belongs to another plan")
+            raise GrantExceededError("grant: grant belongs to another plan")
         leases = self.service.list_leases()
         for node in plan["nodes"]:
             for o in node["targets"]:
@@ -560,7 +568,7 @@ class OrchestratorApp:
                     requires_warm_reuse=bool(node["relay_after"]),
                 )
         if grant and sum(plan["total"].values()) > grant_available(grant, leases):
-            raise GrantExceededError("insufficient available grant balance")
+            raise GrantExceededError("grant: insufficient available grant balance")
 
     def submit(
         self, cfg: Config, grant: BudgetGrant | None, key: str | None
@@ -580,16 +588,18 @@ class OrchestratorApp:
             and grant.note.startswith("plan:")
             and grant.note != "plan:" + plan["plan_digest"]
         ):
-            raise GrantExceededError("grant belongs to another plan")
+            raise GrantExceededError("grant: grant belongs to another plan")
         nodes = self.nodes(cfg)
         parents = {n.relay_after for n in nodes}
         specs = []
         recipes: dict[str, Any] = {}
-        for n in nodes:
-            spec, _ = self.packager.prepare_spec_and_inputs(n.job, self.targets)
+        for n, approved in zip(nodes, plan["nodes"], strict=True):
+            spec, staged = self.packager.prepare_spec_and_inputs(n.job, self.targets)
             digest = spec.compute_spec_sha256()
-            recipe = n.job.to_dict()
-            if digest in recipes and recipes[digest]["datasets"] != recipe["datasets"]:
+            if staged.digests != approved["input_digests"]:
+                raise GrantExceededError("grant: inputs changed after approval")
+            recipe = {"job": n.job.to_dict(), "inputs": staged.digests}
+            if digest in recipes and recipes[digest]["inputs"] != recipe["inputs"]:
                 raise ValueError("distinct datasets require distinct dataset_version")
             recipes[digest] = recipe
             warm = bool(n.relay_after or n.node_id in parents) and (
@@ -609,39 +619,101 @@ class OrchestratorApp:
                     n.bindings,
                 )
             )
+        raw = canonical_json(recipes)
+        recipe_digest = hashlib.sha256(raw).hexdigest()
         wf = WorkflowSpec(
             tuple(specs),
             cfg.name if isinstance(cfg, WorkflowConfig) else "job",
             grant.grant_id if grant else None,
+            recipe_digest,
+            self._config_digest(),
+            {
+                row["node_id"]: self._input_hashes(row["input_digests"])
+                for row in plan["nodes"]
+            },
         )
         _ordered(wf)
+        path = self.root / "recipes" / (recipe_digest + ".json")
+        if not path.exists():
+            atomic(path, raw)
+        elif path.read_bytes() != raw:
+            raise ValueError("workflow recipe changed")
         state = self.engine.submit_workflow(wf, idempotency_key=key)
         if replay and state.status != WorkflowStatus.PENDING:
             return state
-        atomic(
-            self.root / "recipes" / (state.workflow_id + ".json"),
-            canonical_json(recipes),
-        )
         return self.tick(state.workflow_id)
+
+    @staticmethod
+    def _input_hashes(inputs: dict[str, Any]) -> tuple[str, ...]:
+        return (
+            inputs["code"],
+            inputs["lock"],
+            *inputs["datasets"],
+            *([inputs["initial_weights"]] if inputs["initial_weights"] else []),
+        )
+
+    def _config_digest(self) -> str:
+        return hashlib.sha256(canonical_json(self.config.to_dict())).hexdigest()
+
+    def verify_config(self, workflow_id: str | None) -> None:
+        if workflow_id:
+            pinned = self.engine.get_workflow_state(
+                workflow_id
+            ).spec.target_config_digest
+            if pinned and pinned != self._config_digest():
+                raise GrantExceededError(
+                    "grant: target configuration changed since approval"
+                )
 
     def tick(self, key: str) -> WorkflowState:
         state = self.engine.get_workflow_state(key)
-        path = self.root / "recipes" / (state.workflow_id + ".json")
-        if path.exists():
-            recipes = loads_strict_json(path.read_bytes())
-            for n in state.spec.nodes:
-                if state.nodes[n.node_id].status.value != "PENDING":
-                    continue
-                digest = n.spec.compute_spec_sha256()
-                if digest not in self.packager._prepared:
-                    spec, _ = self.packager.prepare_spec_and_inputs(
-                        JobConfig.from_dict(recipes[digest]), self.targets
+        self.verify_config(key)
+        pinned = state.spec.recipe_digest
+        path = self.root / "recipes" / ((pinned or state.workflow_id) + ".json")
+        pending = [
+            n
+            for n in state.spec.nodes
+            if state.nodes[n.node_id].status.value == "PENDING"
+            and not state.nodes[n.node_id].submitting
+        ]
+        if pending:
+            if not state.spec.grant_id:
+                paid = {
+                    t.target_id
+                    for t in self.service.list_targets()
+                    if t.billing_unit is not BillingUnit.NONE
+                }
+                if any(
+                    set(self.engine._targets(node)).issubset(paid) for node in pending
+                ):
+                    raise GrantExceededError(
+                        "grant: paid target requires an active grant"
                     )
-                    if spec != n.spec:
-                        raise ValueError("workflow inputs changed")
+            if not path.is_file():
+                raise ValueError(
+                    "workflow recipe missing, restore it or resubmit the original plan"
+                )
+            raw = path.read_bytes()
+            if pinned and hashlib.sha256(raw).hexdigest() != pinned:
+                raise ValueError("workflow recipe changed")
+            recipes = loads_strict_json(raw)
+            for n in pending:
+                digest = n.spec.compute_spec_sha256()
+                if digest not in recipes:
+                    raise ValueError("workflow node recipe missing")
+                recipe = recipes[digest]
+                job = JobConfig.from_dict(recipe["job"] if pinned else recipe)
+                spec, staged = self.packager.prepare_spec_and_inputs(job, self.targets)
+                if spec != n.spec or (
+                    pinned
+                    and (
+                        staged.digests != recipe["inputs"]
+                        or self._input_hashes(staged.digests)
+                        != state.spec.input_digests.get(n.node_id)
+                    )
+                ):
+                    raise GrantExceededError("grant: workflow inputs changed")
         state = self.engine.tick_workflow(key)
-        if not any(n.status.value == "PENDING" for n in state.nodes.values()):
-            path.unlink(missing_ok=True)
         if state.status in (
             WorkflowStatus.FAILED,
             WorkflowStatus.STOPPED,
@@ -668,6 +740,8 @@ class OrchestratorApp:
         if attempt not in self.cursors and meta.exists():
             cursor = loads_strict_json(meta.read_bytes())
             self.cursors[attempt] = (cursor["stream_id"], cursor["offset"])
+            if cursor.get("discard"):
+                self.partial_lines[attempt] = None
         stream, offset = self.cursors.get(attempt, ("", 0))
         query = api.LogsQuery(
             state.lease_id, attempt, state.generation, offset, 65536, stream or None
@@ -687,14 +761,35 @@ class OrchestratorApp:
             and offset >= result.earliest_offset
         ):
             data = path.read_bytes()
-        raw = self.redactor.text(data.decode(errors="replace") + result.data).encode()
+        # Persist only complete lines. A restart rereads the buffered suffix.
+        tail = self.partial_lines.get(attempt, "")
+        if stream != result.stream_id or offset < result.earliest_offset:
+            tail = None if result.earliest_offset else ""
+        chunk = result.data
+        if tail is None:
+            _, newline, chunk = chunk.partition("\n")
+            tail = "" if newline else None
+        complete, _, partial = ((tail or "") + chunk).rpartition("\n")
+        if complete or "\n" in chunk:
+            complete += "\n"
+        if AttemptStateMachine.is_terminal(state.attempt_state) and not result.data:
+            complete += partial
+            partial = ""
+        self.partial_lines[attempt] = (
+            None if tail is None or len(partial) > CACHE_LIMIT else partial
+        )
+        raw = data + self.redactor.text(complete).encode()
         atomic(path, raw[-CACHE_LIMIT:])
         self.cursors[attempt] = (result.stream_id, result.next_offset)
         atomic(
             meta,
             canonical_json(
                 self.redactor.data(
-                    {"stream_id": result.stream_id, "offset": result.next_offset}
+                    {
+                        "stream_id": result.stream_id,
+                        "offset": max(0, result.next_offset - len(partial.encode())),
+                        "discard": self.partial_lines[attempt] is None,
+                    }
                 )
             ),
         )
@@ -717,7 +812,15 @@ class OrchestratorApp:
         if state.attempt_state != AttemptState.LOST or not state.resume_anchor:
             return state
         track = self.service.store.snapshot(state.track_id)[0]
+        self.verify_config(track.workflow_id)
         if not track.grant_id:
+            if (
+                self.service.resolve(track.target_id)
+                .provider.capabilities()
+                .billing_unit
+                is BillingUnit.NONE
+            ):
+                return self.service.resume_experiment(state.track_id)
             return state
         grant = self.grant(track.grant_id)
         if (

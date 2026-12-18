@@ -47,7 +47,7 @@ def test_secret_refs(tmp_path, monkeypatch):
         assert "sensitive" not in str(exc.value)
 
 
-def test_targets(tmp_path):
+def test_targets(tmp_path, monkeypatch):
     path = tmp_path / "targets.json"
     data = {
         "schema_version": 1,
@@ -59,9 +59,24 @@ def test_targets(tmp_path):
         },
     }
     path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="local_dir"):
+        load_targets_config(path)
+    monkeypatch.setenv("STORAGE_KEY", "private-value")
+    data["storages"]["remote"] = {
+        "type": "lan_http",
+        "base_url": "http://localhost:8000",
+        "credential_ref": "env:STORAGE_KEY",
+    }
+    data["targets"]["c"]["storage"] = "remote"
+    path.write_text(json.dumps(data))
     targets, profiles, secrets = build_execution_targets(load_targets_config(path))
-    assert not secrets and profiles["m"].gpu_count == 1
-    assert targets[0].max_active_leases is None and targets[1].remote_port == 18080
+    assert secrets and profiles["m"].gpu_count == 1
+    assert targets[1].max_active_leases is None and targets[1].remote_port == 18080
+    data["targets"]["c"]["rates"] = {"T4": 0}
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="positive"):
+        load_targets_config(path)
+    del data["targets"]["c"]["rates"]
     for key in (
         "refresh_token",
         "client_secret",

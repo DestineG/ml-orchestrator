@@ -45,9 +45,10 @@ from ml_orch.contracts.spec_policy import (
     TrackState,
 )
 from ml_orch.contracts.storage import ObjectRef, StorageBackend
+from ml_orch.ops.redact import redact_text
 
 from .broker import HttpBroker, InvalidRequestError
-from .grants import BudgetGrant
+from .grants import BudgetGrant, GrantExceededError, grant_reservation
 from .ledger import (
     AttemptRecord,
     BillingScopeState,
@@ -81,6 +82,7 @@ class LocalControlService(ControlService):
         remote_port: int = 8080,
         safety_buffer: float | None = None,
         drain_timeout_s: int = 60,
+        require_grant_for_paid: bool = True,
         broker: HttpBroker | None = None,
     ) -> None:
         if state_dir is None or (provider is None) != (storage is None):
@@ -94,7 +96,9 @@ class LocalControlService(ControlService):
         )
         self._targets: dict[str, ExecutionTarget] = {}
         self._default: str | None = None
-        self.ledger = BudgetLedger(self.store)
+        self.ledger = BudgetLedger(
+            self.store, require_grant_for_paid=require_grant_for_paid
+        )
         self.broker = broker or HttpBroker(
             provider, self.store, remote_port=remote_port
         )
@@ -173,7 +177,9 @@ class LocalControlService(ControlService):
                 self._default = key
             if default or not self._targets:
                 self.ledger = BudgetLedger(
-                    self.store, billing_scope=record.billing_scope
+                    self.store,
+                    billing_scope=record.billing_scope,
+                    require_grant_for_paid=self.ledger.require_grant,
                 )
             self._targets[key] = target
             return record
@@ -344,21 +350,36 @@ class LocalControlService(ControlService):
                     leases={**d.leases, **pending},
                 )
             )
+        failures = []
         for key in pending:
-            self.reconciler.release(key)
+            try:
+                self.reconciler.release(key)
+            except Exception:  # noqa: BLE001 - continue independent releases
+                failures.append(key)
         if stop_active:
-            for t in d.tracks.values():
-                if (
-                    t.grant_id == grant_id
+            with self.store.lock:
+                d = self.store.data
+                keys = [
+                    t.track_id
+                    for t in d.tracks.values()
+                    if t.grant_id == grant_id
                     and d.targets[t.target_id].billing_unit is not B.NONE
-                ):
-                    with self.store.track_lock(t.track_id):
-                        current, attempt, _ = self.store.snapshot(t.track_id)
+                ]
+            for key in keys:
+                try:
+                    with self.store.track_lock(key):
+                        current, attempt, _ = self.store.snapshot(key)
                         if (
-                            current.attempt_id == t.attempt_id
+                            current.grant_id == grant_id
                             and not AttemptStateMachine.is_terminal(attempt.state)
                         ):
-                            self.stop_experiment(t.track_id)
+                            self.stop_experiment(key)
+                except Exception:  # noqa: BLE001 - isolate provider failures
+                    failures.append(key)
+        if failures:
+            raise GenerationConflictError(
+                "grant revoked but failed to stop: " + ", ".join(failures)
+            )
         return self.get_grant(grant_id)
 
     def list_leases(self, target_id: str | None = None) -> list[LeaseRecord]:
@@ -607,6 +628,9 @@ class LocalControlService(ControlService):
         target = self._active(t.target_id)
         with self.store.lock:
             generation = self.store.data.generations.get(key, 0) + 1
+            self.ledger.for_scope(target.billing_scope).check_grant(
+                self.store.data, t, target, 0, is_resume=generation > 1
+            )
         a = AttemptRecord(
             t.attempt_id,
             generation,
@@ -805,6 +829,48 @@ class LocalControlService(ControlService):
             "ML_ORCH_HANDOFF_TOKEN": l.handoff.token if l.handoff else "",
         }
 
+    def _authorized(
+        self,
+        t: TrackRecord,
+        a: AttemptRecord,
+        lease: LeaseRecord,
+        target: ExecutionTarget,
+        start: api.StartJobRequest | None = None,
+    ) -> bool:
+        """Publish send intent in the same transaction as the final grant check."""
+        with self.store.lock:
+            try:
+                self.ledger.for_scope(lease.billing_scope).check_grant(
+                    self.store.data,
+                    t,
+                    target,
+                    grant_reservation(lease),
+                    exclude_request_id=lease.request_id,
+                    is_resume=a.generation > 1,
+                    warm=lease.lease_epoch > 0,
+                )
+                if start:
+                    self.store.save(attempt=replace(a, start_intent=start))
+                elif lease.state is L.ALLOCATING:
+                    self.store.save(lease=replace(lease, acquire_sent=True))
+                return True
+            except GrantExceededError as exc:
+                pending = lease.transition(L.RELEASE_PENDING)
+                local_only = lease.state is L.ALLOCATING
+                self.store.save(
+                    lease=pending.transition(L.RELEASED) if local_only else pending,
+                    attempt=replace(
+                        a,
+                        state=A.FAILED,
+                        detached=local_only,
+                        segment_closed=local_only,
+                        error_signature=str(exc),
+                    ),
+                )
+        if not local_only:
+            self.reconciler.release(lease.request_id)
+        return False
+
     def _launch(self, key: str) -> TrackState:
         t, a, l = self.store.current(key)
         target = self.resolve(t.target_id)
@@ -822,8 +888,9 @@ class LocalControlService(ControlService):
                     self.store.save(lease=l.transition(L.ALLOCATION_UNKNOWN))
                     self.broker.changes(before)
                     return self._reconcile_track(key)
+                if not self._authorized(t, a, l, target):
+                    return self.store.state(key)
                 l = replace(l, acquire_sent=True)
-                self.store.save(lease=l)
                 try:
                     desc = target.provider.acquire(l.request_id, t.spec.hardware)
                     if desc.request_id != l.request_id:
@@ -837,11 +904,14 @@ class LocalControlService(ControlService):
                     self.store.save(
                         lease=l.transition(L.RELEASE_PENDING).transition(L.RELEASED),
                         attempt=replace(
-                            a, state=A.FAILED, detached=True, error_signature=str(exc)
+                            a,
+                            state=A.FAILED,
+                            detached=True,
+                            error_signature=redact_text(str(exc)),
                         ),
                     )
                     self.broker.changes(before)
-                    raise
+                    raise type(exc)(redact_text(str(exc))) from None
                 except (OSError, MlOrchError, RuntimeError, ValueError):
                     self.store.save(lease=l.transition(L.ALLOCATION_UNKNOWN))
                     self.broker.changes(before)
@@ -878,6 +948,8 @@ class LocalControlService(ControlService):
             before = self.store.state(key)
         fence = a.fence(l)
         if l.state is L.BOOTSTRAPPING:
+            if not a.start_intent and not self._authorized(t, a, l, target):
+                return self.store.state(key)
             try:
                 assert l.descriptor
                 config = target.bootstrap_config or self.bootstrap_config
@@ -904,7 +976,9 @@ class LocalControlService(ControlService):
             except Exception as exc:
                 self.store.save(
                     lease=l.transition(L.RELEASE_PENDING),
-                    attempt=replace(a, state=A.FAILED, error_signature=str(exc)),
+                    attempt=replace(
+                        a, state=A.FAILED, error_signature=redact_text(str(exc))
+                    ),
                 )
                 self.broker.changes(before)
                 self.reconciler.reconcile_track(key)
@@ -926,8 +1000,9 @@ class LocalControlService(ControlService):
         )
         request = a.start_intent or api.StartJobRequest("start-" + a.attempt_id, body)
         if not a.start_intent:
+            if not self._authorized(t, a, l, target, request):
+                return self.store.state(key)
             a = replace(a, start_intent=request)
-            self.store.save(attempt=a)
         try:
             receipt = self.broker.call(
                 fence.lease_id, lambda c: c.start_job(request), target_id=t.target_id
@@ -936,7 +1011,9 @@ class LocalControlService(ControlService):
         except InvalidRequestError as exc:
             self.store.save(
                 lease=l.transition(L.RELEASE_PENDING),
-                attempt=replace(a, state=A.FAILED, error_signature=str(exc)),
+                attempt=replace(
+                    a, state=A.FAILED, error_signature=redact_text(str(exc))
+                ),
             )
             self.broker.changes(before)
             self.reconciler.release(l.request_id)
@@ -999,7 +1076,7 @@ class LocalControlService(ControlService):
                         return self.stop_experiment(track_id)
                     if a.pending_policy and not a.stop and a.state is not A.DRAINING:
                         self.update_policy(track_id, a.pending_policy.body.policy)
-                except (OSError, PolicyFrozenError):
+                except (OSError, PolicyFrozenError, GrantExceededError):
                     pass
             return self.reconciler.reconcile_track(
                 track_id, channel_reachable=l.state is L.OCCUPIED and a.start_accepted
@@ -1092,6 +1169,37 @@ class LocalControlService(ControlService):
             accrued = min(old, rate * (elapsed + 60.0) / 3600.0)
             if not a.pending_policy and unit is not B.NONE and amount < accrued:
                 raise PolicyFrozenError("policy reduction below accrued spend")
+
+            def validate_extension() -> None:
+                if (unit is not B.NONE or t.grant_id) and (
+                    amount > old
+                    or policy.hard_deadline_s > t.policy.hard_deadline_s
+                    or policy.authorized_duration_s > t.policy.authorized_duration_s
+                    or policy.heartbeat_timeout_s > t.policy.heartbeat_timeout_s
+                    or (policy.max_cu or 0) > (t.policy.max_cu or 0)
+                    or (policy.max_usd or 0) > (t.policy.max_usd or 0)
+                ):
+                    if t.grant_id:
+                        grant = self.store.data.grants.get(t.grant_id)
+                        if (
+                            not grant
+                            or grant.revoked
+                            or grant.expires_at_s <= time.time()
+                        ):
+                            raise GrantExceededError("grant: inactive grant")
+                    self.ledger.for_scope(l.billing_scope).check_grant(
+                        self.store.data,
+                        replace(t, policy=policy),
+                        target,
+                        amount,
+                        exclude_request_id=l.request_id,
+                        is_resume=a.generation > 1,
+                        warm=l.lease_epoch > 0,
+                    )
+
+            if a.pending_policy:
+                with self.store.lock:
+                    validate_extension()
             ambiguous = a.pending_policy_ambiguous or a.pending_policy is not None
             if not a.pending_policy:
                 with self.store.mutex("billing", target.billing_scope):
@@ -1099,23 +1207,7 @@ class LocalControlService(ControlService):
                         self._refresh(target)
                     with self.store.lock:
                         l = self.store.data.leases[l.request_id]
-                        if (
-                            l.grant_id
-                            and unit is not B.NONE
-                            and (
-                                amount > old
-                                or policy.hard_deadline_s > t.policy.hard_deadline_s
-                            )
-                        ):
-                            self.ledger.for_scope(l.billing_scope).check_grant(
-                                self.store.data,
-                                replace(t, policy=policy, grant_id=l.grant_id),
-                                target,
-                                amount,
-                                exclude_request_id=l.request_id,
-                                is_resume=a.generation > 1,
-                                warm=l.lease_epoch > 0,
-                            )
+                        validate_extension()
                         if amount > old and self.ledger.for_scope(
                             l.billing_scope
                         ).available < max(0.0, amount - l.active_segment_cap):
@@ -1256,6 +1348,10 @@ class LocalControlService(ControlService):
                 a.state
             ):
                 raise GenerationConflictError("active or frozen attempt")
+            if grant_id and grant_id != t.grant_id:
+                approval = self.get_grant(grant_id)
+                if (approval.note or "").startswith("plan:"):
+                    raise GrantExceededError("grant: plan grant cannot be transferred")
             destination = self._active(t.target_id if target_id is None else target_id)
             crossing = destination.target_id != t.target_id
             if crossing and (
