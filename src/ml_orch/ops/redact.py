@@ -20,6 +20,7 @@ _PATTERN = re.compile(
     re.IGNORECASE,
 )
 _FLAG = re.compile(rf"(?:^|\s)--?{_NAMES}(?:\s|=|$)", re.IGNORECASE)
+_PEM_MARKER = re.compile(r"-----(BEGIN|END) [A-Z0-9 -]*PRIVATE KEY-----", re.IGNORECASE)
 
 
 class SecretRedactor:
@@ -45,6 +46,19 @@ class SecretRedactor:
         for value in sorted(self._values, key=len, reverse=True):
             text = text.replace(value, _MASK)
         return _PATTERN.sub(_MASK, text)
+
+    def redact_log_chunk(self, text: str, in_pem_block: bool) -> tuple[str, bool]:
+        """Mask complete log lines, carrying PEM state across fetches."""
+        lines = []
+        for line in text.splitlines(keepends=True):
+            mask = in_pem_block
+            for marker in _PEM_MARKER.finditer(line):
+                in_pem_block = marker[1].upper() == "BEGIN"
+                mask = True
+            if mask:
+                line = _MASK + ("\n" if line.endswith("\n") else "")
+            lines.append(line)
+        return self.redact_text("".join(lines)), in_pem_block
 
     def redact_data(self, obj: Any) -> Any:
         if isinstance(obj, Mapping):

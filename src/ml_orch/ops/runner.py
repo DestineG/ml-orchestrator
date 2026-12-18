@@ -227,6 +227,7 @@ class OrchestratorApp:
                 self.redactor.register(os.getenv(ref[4:], ""))
         self.cursors: dict[str, tuple[str, int]] = {}
         self.partial_lines: dict[str, str | None] = {}
+        self.in_pem_block: dict[str, bool] = {}
 
     def compute(self, key: str) -> ComputeProvider:
         t = self.config.targets[key]
@@ -674,7 +675,6 @@ class OrchestratorApp:
             n
             for n in state.spec.nodes
             if state.nodes[n.node_id].status.value == "PENDING"
-            and not state.nodes[n.node_id].submitting
         ]
         if pending:
             if not state.spec.grant_id:
@@ -740,6 +740,7 @@ class OrchestratorApp:
         if attempt not in self.cursors and meta.exists():
             cursor = loads_strict_json(meta.read_bytes())
             self.cursors[attempt] = (cursor["stream_id"], cursor["offset"])
+            self.in_pem_block[attempt] = cursor.get("in_pem_block", False)
             if cursor.get("discard"):
                 self.partial_lines[attempt] = None
         stream, offset = self.cursors.get(attempt, ("", 0))
@@ -778,7 +779,12 @@ class OrchestratorApp:
         self.partial_lines[attempt] = (
             None if tail is None or len(partial) > CACHE_LIMIT else partial
         )
-        raw = data + self.redactor.text(complete).encode()
+        safe, in_pem = self.redactor.redact_log_chunk(
+            complete,
+            stream == result.stream_id and self.in_pem_block.get(attempt, False),
+        )
+        self.in_pem_block[attempt] = in_pem
+        raw = data + safe.encode()
         atomic(path, raw[-CACHE_LIMIT:])
         self.cursors[attempt] = (result.stream_id, result.next_offset)
         atomic(
@@ -789,6 +795,7 @@ class OrchestratorApp:
                         "stream_id": result.stream_id,
                         "offset": max(0, result.next_offset - len(partial.encode())),
                         "discard": self.partial_lines[attempt] is None,
+                        "in_pem_block": in_pem,
                     }
                 )
             ),

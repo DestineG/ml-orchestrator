@@ -26,6 +26,7 @@ from ml_orch.contracts.errors import (
     MlOrchError,
     StorageAuthExpiredError,
     StorageRateLimitError,
+    TargetUnavailableError,
     error_from_dict,
 )
 from ml_orch.contracts.spec_policy import SemanticEvent, TrackState, UsageSummary
@@ -84,8 +85,7 @@ class HttpRuntimeClient(api.RuntimeServiceClient):
                 req, timeout=self.timeout_s
             ) as reply:
                 if (
-                    path == "/healthz"
-                    and self.expected_bundle_sha256
+                    self.expected_bundle_sha256
                     and reply.headers.get("X-ML-Orch-Runtime-SHA256")
                     != self.expected_bundle_sha256
                 ):
@@ -256,9 +256,15 @@ class HttpBroker:
             for force in (False, True):
                 try:
                     if force or key not in self.clients:
-                        url = provider.connect(lease_id, port, force=force)
                         options = getattr(provider, "runtime_client_options", None)
-                        kwargs = options(lease_id) if options else {}
+                        try:
+                            kwargs = options(lease_id) if options else {}
+                        except TargetUnavailableError as exc:
+                            # Credential lookup can encounter the same outage as connect.
+                            raise ConnectionError(
+                                "runtime options unavailable"
+                            ) from exc
+                        url = provider.connect(lease_id, port, force=force)
                         if kwargs:
                             try:
                                 inspect.signature(self.client_factory).bind(

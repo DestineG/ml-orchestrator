@@ -188,7 +188,9 @@ def test_workflow_and_advisor(rig: Rig):
     (track,) = s.list_tracks()
     assert track.grant_id == "g" and track.workflow_id == wf.workflow_id
     s.revoke_grant("g")
-    free = s.submit_experiment(rig.spec, rig.policy, target_id="free", grant_id="g")
+    with pytest.raises(GrantExceededError, match="wrong billing scope"):
+        s.submit_experiment(rig.spec, rig.policy, target_id="free", grant_id="g")
+    free = s.submit_experiment(rig.spec, rig.policy, target_id="free")
     assert s.store.current(free.track_id)[2].grant_id is None
     assert s.get_grant("g").spent == 0
 
@@ -340,16 +342,66 @@ def test_revoke_attempts_all_tracks(rig, monkeypatch):
     assert set(keys) == set(seen) and s.get_grant("g").revoked
 
 
+@pytest.mark.parametrize(
+    "binding,reason",
+    [
+        ({"allowed_targets": ("other",)}, "target outside grant"),
+        ({"bound_workflow_id": "other"}, "wrong workflow"),
+    ],
+)
+def test_free_plan_bindings(rig, binding, reason):
+    s = rig.service
+    free = extra_target(rig, "free", free=True)
+    s.add_target(free)
+    s.create_grant(
+        replace(
+            envelope(rig),
+            billing_scope=free.billing_scope,
+            note="plan:digest",
+            **binding,
+        )
+    )
+    with pytest.raises(GrantExceededError, match=reason):
+        s.submit_experiment(rig.spec, rig.policy, target_id="free", grant_id="g")
+    assert not s.list_tracks()
+
+
 def test_free_resume_rejects_plan_transfer(rig):
     s = rig.service
     s.add_target(extra_target(rig, "free", free=True))
     s.create_grant(replace(envelope(rig), note="plan:digest"))
+    with pytest.raises(GrantExceededError, match="wrong billing scope"):
+        s.submit_experiment(rig.spec, rig.policy, target_id="free", grant_id="g")
     state = s.submit_experiment(rig.spec, rig.policy, target_id="free")
     finish(rig, state)
+    with pytest.raises(GrantExceededError, match="unknown grant"):
+        s.resume_experiment(state.track_id, grant_id="missing")
     with pytest.raises(GrantExceededError, match="cannot be transferred"):
+        s.resume_experiment(
+            state.track_id,
+            target_id="default",
+            grant_id="g",
+            allow_restart_from_scratch=True,
+        )
+    assert not rig.provider.acquire_calls
+    with pytest.raises(GrantExceededError, match="wrong billing scope"):
         s.resume_experiment(
             state.track_id, grant_id="g", allow_restart_from_scratch=True
         )
+
+
+@pytest.mark.parametrize("cap", [None, 1])
+def test_unsent_allocation_rechecks_rate(rig, monkeypatch, cap):
+    s = rig.service
+    s.create_grant(envelope(rig))
+    rig.provider.rate_per_hour = 1
+    monkeypatch.setattr(s, "_launch", s.store.state)
+    state = s.submit_experiment(rig.spec, replace(rig.policy, max_cu=cap), grant_id="g")
+    assert state.lease_state is L.ALLOCATING and not s.list_leases()[0].acquire_sent
+    rig.provider.rate_per_hour = 100
+    result = rig.reload().reconcile_track(state.track_id)
+    assert result.lease_state is L.RELEASED and not rig.provider.acquire_calls
+    assert not rig.starts
 
 
 def test_refusal_scrubbed_in_wal(rig, monkeypatch):

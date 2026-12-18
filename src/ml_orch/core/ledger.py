@@ -274,6 +274,24 @@ class Journal(Message):
     relay_receipts: Mapping[HeaderToken, RelayReceipt] = field(default_factory=dict)
     grants: Mapping[Name, BudgetGrant] = field(default_factory=dict)
 
+    def grant_for_target(
+        self, grant_id: str, target: ExecutionTarget, workflow_id: str | None
+    ) -> BudgetGrant:
+        grant = self.grants.get(grant_id)
+        if grant is None:
+            raise GrantExceededError("grant: unknown grant")
+        if grant.billing_scope != target.billing_scope:
+            raise GrantExceededError("grant: wrong billing scope")
+        if (grant.note or "").startswith("plan:"):
+            if grant.allowed_targets and target.target_id not in grant.allowed_targets:
+                raise GrantExceededError("grant: target outside grant")
+            if (
+                grant.bound_workflow_id is not None
+                and grant.bound_workflow_id != workflow_id
+            ):
+                raise GrantExceededError("grant: wrong workflow")
+        return grant
+
     def debit(self, lease: LeaseRecord, cost: float) -> Journal:
         if not lease.grant_id or cost <= 0:
             return self
@@ -796,21 +814,24 @@ class BudgetLedger:
         warm: bool = False,
         exclude_request_id: str | None = None,
     ) -> None:
-        if d.billing_scopes[self.billing_scope].billing_unit is BillingUnit.NONE:
-            return
+        free = d.billing_scopes[self.billing_scope].billing_unit is BillingUnit.NONE
         if track.grant_id is None:
-            if self.require_grant:
+            if not free and self.require_grant:
                 raise GrantExceededError("grant: paid target requires an active grant")
             return
+        owner = workflow_id if workflow_id is not None else track.workflow_id
+        grant = d.grant_for_target(track.grant_id, target, owner)
+        if free:
+            return
         check_grant_admission(
-            d.grants.get(track.grant_id),
+            grant,
             d.leases.values(),
             billing_scope=self.billing_scope,
             target_id=target.target_id,
             supports_native_deadline=target.provider.capabilities().supports_native_deadline,
             needed_amount=amount,
             duration_s=track.policy.hard_deadline_s,
-            workflow_id=workflow_id if workflow_id is not None else track.workflow_id,
+            workflow_id=owner,
             is_resume=is_resume,
             requires_warm_reuse=warm,
             exclude_request_id=exclude_request_id,

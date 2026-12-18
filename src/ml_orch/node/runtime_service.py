@@ -1573,7 +1573,7 @@ class RuntimeService:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
-                if status == 200 and isinstance(result, HealthzResponse) and bundle_sha:
+                if status in (200, 202) and bundle_sha:
                     self.send_header("X-ML-Orch-Runtime-SHA256", bundle_sha)
                 self.end_headers()
                 self.wfile.write(raw)

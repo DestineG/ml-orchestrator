@@ -332,6 +332,76 @@ def test_split_log_secret(prefix, tmp_path, monkeypatch, capsys):
     assert "safe" in raw and "efgh" not in raw and "abcd" not in raw
 
 
+def test_pem_log_across_restart(tmp_path, monkeypatch, capsys):
+    from ml_orch.contracts.runtime_api import LogsResponse
+
+    sample(tmp_path, monkeypatch, capsys)
+    key = call(capsys, "run", "job.json")["data"]["track_id"]
+    app = OrchestratorApp()
+    state = app.service.get_experiment_state(key)
+    path = app.root / "logs" / (state.attempt_id + ".log")
+    begin = "safe\n-----begin RSA PRIVATE KEY-----\n"
+    body = "MIIEabcdef\n123456789==\n"
+    raw = begin + body + "-----END RSA PRIVATE KEY-----\nafter\n"
+    cuts = iter([len(begin) + 4, len(begin + body), len(raw)])
+
+    def fetch(lease, operation, **kwargs):
+        class Client:
+            def get_logs(self, query):
+                end = next(cuts)
+                return LogsResponse("pem", 0, end, False, raw[query.offset : end])
+
+        return operation(Client())
+
+    for _ in range(3):
+        app = OrchestratorApp()
+        monkeypatch.setattr(app.service.broker, "call", fetch)
+        app.capture(state)
+        assert "MIIE" not in path.read_text() and "123456" not in path.read_text()
+    assert path.read_text() == "safe\n" + "[REDACTED]\n" * 4 + "after\n"
+
+
+def test_restart_submitting_failover(tmp_path, monkeypatch, capsys):
+    from unittest.mock import patch
+
+    from ml_orch.config.loader import load_job_config
+    from ml_orch.contracts.errors import TargetUnavailableError
+
+    sample(tmp_path, monkeypatch, capsys)
+    cfg = json.loads(Path("targets.json").read_bytes())
+    cfg["targets"]["second"] = cfg["targets"]["offline"]
+    Path("targets.json").write_text(json.dumps(cfg))
+    job = replace(
+        load_job_config("job.json"),
+        target_id=None,
+        candidate_targets=("offline", "second"),
+    )
+    app = OrchestratorApp()
+    with (
+        patch.object(
+            app.service, "_submit_workflow_track", side_effect=RuntimeError("crash")
+        ),
+        pytest.raises(RuntimeError, match="crash"),
+    ):
+        app.submit(job, None, "restart")
+    key = app.engine._journal.receipts["restart"].workflow_id
+    app = OrchestratorApp()
+    intent = app.engine.get_workflow_state(key).nodes["job"].submitting
+    assert intent and intent.target_id == "offline"
+    with patch.object(
+        app.service.resolve("offline").provider,
+        "acquire",
+        side_effect=TargetUnavailableError(),
+    ):
+        state = app.tick(key)
+    assert state.nodes["job"].target_id == "second"
+    for _ in range(5):
+        if state.status.value == "SUCCEEDED":
+            break
+        state = app.tick(key)
+    assert state.status.value == "SUCCEEDED"
+
+
 def test_legacy_paid_tick_requires_grant(tmp_path, monkeypatch, capsys):
     from ml_orch.config.loader import load_job_config
     from ml_orch.core import WorkflowNode, WorkflowSpec

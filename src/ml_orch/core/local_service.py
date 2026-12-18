@@ -534,6 +534,9 @@ class LocalControlService(ControlService):
                 return replay
             target_id = self._affinity_target(relay, target_id)
         target = self._active(target_id)
+        if grant_id is not None:
+            with self.store.lock:
+                self.store.data.grant_for_target(grant_id, target, None)
         inputs = self._resolve_inputs(target, spec)
         key = uuid4().hex
         with self.store.track_lock(key):
@@ -840,6 +843,15 @@ class LocalControlService(ControlService):
         """Publish send intent in the same transaction as the final grant check."""
         with self.store.lock:
             try:
+                if lease.state is L.ALLOCATING and not lease.acquire_sent:
+                    rate = target.provider.estimate_rate_per_hour(t.spec.hardware)
+                    required = self._segment_amount(
+                        t, rate, target, target.startup_margin_s
+                    )
+                    if required > lease.initial_reservation:
+                        raise GrantExceededError(
+                            "grant: allocation reservation insufficient"
+                        )
                 self.ledger.for_scope(lease.billing_scope).check_grant(
                     self.store.data,
                     t,
@@ -854,7 +866,7 @@ class LocalControlService(ControlService):
                 elif lease.state is L.ALLOCATING:
                     self.store.save(lease=replace(lease, acquire_sent=True))
                 return True
-            except GrantExceededError as exc:
+            except BudgetExceededError as exc:
                 pending = lease.transition(L.RELEASE_PENDING)
                 local_only = lease.state is L.ALLOCATING
                 self.store.save(
@@ -1348,11 +1360,14 @@ class LocalControlService(ControlService):
                 a.state
             ):
                 raise GenerationConflictError("active or frozen attempt")
-            if grant_id and grant_id != t.grant_id:
-                approval = self.get_grant(grant_id)
-                if (approval.note or "").startswith("plan:"):
-                    raise GrantExceededError("grant: plan grant cannot be transferred")
             destination = self._active(t.target_id if target_id is None else target_id)
+            if grant_id is not None:
+                with self.store.lock:
+                    approval = self.store.data.grant_for_target(
+                        grant_id, destination, t.workflow_id
+                    )
+                if grant_id != t.grant_id and (approval.note or "").startswith("plan:"):
+                    raise GrantExceededError("grant: plan grant cannot be transferred")
             crossing = destination.target_id != t.target_id
             if crossing and (
                 destination.storage_namespace_id != target.storage_namespace_id

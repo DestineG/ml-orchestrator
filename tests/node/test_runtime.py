@@ -961,7 +961,7 @@ def test_authenticated_routes(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "ml_orch.node.runtime_service.current_runtime_bundle_sha256", lambda: "b" * 64
     )
-    proxy, _, _ = setup_job(tmp_path)
+    proxy, _, request = setup_job(tmp_path)
     svc = RuntimeService(tmp_path / "node", proxy)
     server = svc.http_server()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -984,9 +984,16 @@ def test_authenticated_routes(tmp_path, monkeypatch):
                 }
                 conn.close()
         base = f"http://127.0.0.1:{server.server_port}"
-        HttpRuntimeClient(
+        client = HttpRuntimeClient(
             base, auth_token="private-token", expected_bundle_sha256="b" * 64
-        ).healthz()
+        )
+        client.healthz()
+        client.start_job(request)
+        client.get_state(Q)
+        with pytest.raises(ConnectionError, match="runtime bundle SHA-256 mismatch"):
+            HttpRuntimeClient(
+                base, auth_token="private-token", expected_bundle_sha256="a" * 64
+            ).get_state(Q)
         with pytest.raises(ConnectionError, match="mismatch"):
             HttpRuntimeClient(
                 base, auth_token="private-token", expected_bundle_sha256="a" * 64

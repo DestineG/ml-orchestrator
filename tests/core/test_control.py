@@ -1308,6 +1308,32 @@ def test_acquire_target_unavailable_releases_budget_and_fails_cleanly(
     assert attempt.state is A.FAILED and attempt.detached
 
 
+def test_reconnect_requires_bundle_header(rig):
+    from ml_orch.core.broker import HttpRuntimeClient
+
+    state = rig.start()
+    url = rig.provider.connect_url_factory(state.lease_id, 0)
+    client = HttpRuntimeClient(url, expected_bundle_sha256="a" * 64)
+    with pytest.raises(ConnectionError, match="runtime bundle SHA-256 mismatch"):
+        client.get_state(
+            api.StateQuery(state.lease_id, state.attempt_id, state.generation)
+        )
+
+
+def test_options_error_precedes_tunnel(rig, monkeypatch):
+    def unavailable(key):
+        raise ValueError("missing bundle")
+
+    monkeypatch.setattr(
+        rig.provider, "runtime_client_options", unavailable, raising=False
+    )
+    monkeypatch.setattr(
+        rig.provider, "connect", lambda *a, **kw: pytest.fail("tunnel opened")
+    )
+    with pytest.raises(ValueError, match="missing bundle"):
+        rig.service.broker.call("lease", lambda client: client.healthz())
+
+
 @pytest.mark.parametrize("legacy", [True, False])
 def test_broker_forwards_lease_options(rig, monkeypatch, legacy):
     from ml_orch.core.broker import HttpRuntimeClient
